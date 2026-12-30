@@ -17,8 +17,8 @@ test('MVP protects shared root against deletion and empty store writes',()=>{
  assert.match(rules.roomLive['.write'],/newData.hasChild\('payments'\)/)
 })
 test('only admins can approve staff and initialize server',()=>{
- assert.match(app,/async function addStaff\(\)\{\s*if\(!isAdmin\)return/)
- assert.match(app,/async function importLocal\(\)\{\s*if\(!isAdmin\)return/)
+ assert.match(app,/async function approveStaff\([^)]*\)\{\s*if\(!isAdmin/)
+ assert.match(app,/async function importLocal\(confirmed=false\)\{\s*if\(!isAdmin\)return/)
  assert.match(app,/remoteState==='empty'&&isAdmin&&/)
 })
 test('legacy checkout uses transaction to store room closure and sale',()=>{

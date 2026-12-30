@@ -8,18 +8,21 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "test:emulator": "firebase emulators:exec --only database --project demo-room-live-perf \"node --test tests/emulator/*.test.mjs\""
   },
   "dependencies": {
+    "firebase": "^12.6.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "firebase": "^12.6.0"
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.0",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.2.1",
+    "firebase-tools": "^15.40.0",
     "oxlint": "^1.92.0",
     "typescript": "~7.0.2",
     "vite": "^8.3.6"

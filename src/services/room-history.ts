@@ -1,7 +1,7 @@
 import type { RoomHistory, Store } from '../store-model'
 
 /** Snapshot only the current room run, never earlier runs from the same room. */
-export function captureRoomHistory(store:Store,roomUid:string,ended:number,outcome:RoomHistory['outcome']):RoomHistory|undefined {
+export function captureRoomHistory(store:Store,roomUid:string,ended:number,outcome:RoomHistory['outcome'],historyId?:string):RoomHistory|undefined {
   const room=store.rooms.find(r=>(r.uid??r.id)===roomUid)
   if(!room)return
   const same=(v:{room:string;roomUid?:string})=>v.roomUid?v.roomUid===roomUid:v.room===room.id
@@ -19,5 +19,5 @@ export function captureRoomHistory(store:Store,roomUid:string,ended:number,outco
   const visits=started===null?[]:store.visits.filter(v=>same(v)&&v.entered>=started&&v.entered<=ended)
   const staff=visits.map(v=>({tag:v.tag,name:store.attendance?.find(a=>a.id===v.tag)?.name??v.tag,entered:v.entered,exited:v.exited??ended})).sort((a,b)=>a.entered-b.entered)
   const events=started===null?[]:runLogs.filter(l=>l.at>=started).map(l=>({at:l.at,action:l.action.replace(/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/gi,'직원')})).sort((a,b)=>a.at-b.at)
-  return {id:crypto.randomUUID(),room:room.id,roomUid,shop:shop?.name??'가게',group:group?.name??'기본 묶음',started,ended,outcome,memo:room.memo??'',staff,events}
+  return {id:historyId??roomUid+'-'+ended+'-'+outcome,room:room.id,roomUid,shop:shop?.name??'가게',group:group?.name??'기본 묶음',started,ended,outcome,memo:room.memo??'',staff,events}
 }

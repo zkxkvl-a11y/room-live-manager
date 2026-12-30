@@ -50,7 +50,7 @@ export function normalizeRemote(raw: Store): Store {
     value && typeof value==='object' ? Object.values(value) as T[] : []
   const rooms=array<Room>(raw.rooms).map(r=>({...r,tags:array<string>(r.tags),started:r.started??null,ends:r.ends??null}))
   const groups=array<Group>(raw.groups).map(g=>({...g,layout:Array.isArray(g.layout)?g.layout:[]}))
-  return sanitizeWings({...seed,...raw,rooms,tags:array<string>(raw.tags),attendance:array<Attendance>(raw.attendance),attendanceTeams:array<AttendanceTeam>(raw.attendanceTeams),attendanceShifts:array<AttendanceShift>(raw.attendanceShifts),logs:array<Log>(raw.logs),visits:array<Visit>(raw.visits),sessions:array<Session>(raw.sessions),roomHistory:array<RoomHistory>(raw.roomHistory),payments:array<Payment>(raw.payments),shops:array<Shop>(raw.shops),groups})
+  return sanitizeWings({...seed,...raw,rooms,tags:array<string>(raw.tags),attendance:array<Attendance>(raw.attendance),attendanceTeams:array<AttendanceTeam>(raw.attendanceTeams),attendanceShifts:array<AttendanceShift>(raw.attendanceShifts).map(x=>({...x,clockOut:x.clockOut??null})),logs:array<Log>(raw.logs),visits:array<Visit>(raw.visits).map(x=>({...x,exited:x.exited??null})),sessions:array<Session>(raw.sessions).map(x=>({...x,ended:x.ended??null})),roomHistory:array<RoomHistory>(raw.roomHistory),payments:array<Payment>(raw.payments),shops:array<Shop>(raw.shops),groups})
 }
 export const format = (ms: number) => { const n = Math.max(0, Math.ceil(ms / 1000)); return [Math.floor(n / 3600), Math.floor(n % 3600 / 60), n % 60].map(x => String(x).padStart(2, '0')).join(':') }
 // KST operating day: 17:00 inclusive through next-day 13:00 exclusive.

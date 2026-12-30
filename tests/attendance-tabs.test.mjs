@@ -13,6 +13,6 @@ test('attendance membership persists without deleting staff',()=>{
  assert.match(model,/teamId\?:string/)
  assert.match(model,/attendanceTeams\?:AttendanceTeam\[\]/)
  assert.match(model,/attendanceTeams:array<AttendanceTeam>/)
- assert.match(app,/teamId:e\.target\.value/)
- assert.match(app,/소속 인원은 삭제되지 않고 미분류로 이동/)
+ assert.match(app,/updateAttendanceTeam\(h\.id,e\.target\.value\)/)
+ assert.match(app,/소속 인원은 미분류로 이동/)
 })

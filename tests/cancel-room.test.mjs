@@ -11,7 +11,7 @@ test('cancel flow leaves payment ledger untouched and closes session and visits'
  assert.match(service,/진행삭제 · 결제 없이 종료/)
 })
 test('cancel requires confirmation and uses an atomic transaction',()=>{
- assert.match(app,/confirm\('진행삭제하면 결제 없이 즉시 종료됩니다/)
+ assert.match(app,/askConfirm\('진행삭제','결제 없이 방을 종료하고 진행 기록만 남길까요\?'/)
  assert.match(app,/runTransaction\(target,current=>/)
  assert.match(app,/applyCancelRoom\(previous,id,at,logId\)/)
  assert.match(app,/>진행삭제<\/button>/)
