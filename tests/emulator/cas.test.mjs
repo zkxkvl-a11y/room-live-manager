@@ -67,6 +67,14 @@ test('server rejects duplicate assignments even when client validation is bypass
  op.patch['roomLivePerf/core'].state.rooms[1].tags=['a']
  await assertFails(update(ref(worker),op.patch))
 })
+test('checkout cannot reuse an existing payment instead of saving a new sale',async()=>{
+ await env.withSecurityRulesDisabled(context=>set(ref(context.database(),'roomLivePerf/finance/payments/old'),{id:'old',room:'1T',roomUid:'r1',amount:1000,method:'현금',at:5,startedAt:1}))
+ const core=(await get(ref(worker,'roomLivePerf/core'))).val(),op=patchFor(core,'reuse-payment',close)
+ op.patch['roomLivePerf/core'].last.kind='checkout'
+ op.patch['roomLivePerf/finance/meta']={revision:1,lastOperation:'reuse-payment',paymentId:'old',roomIndex:0,kind:'checkout'}
+ await assertFails(update(ref(worker),op.patch))
+ assert.equal((await get(ref(worker,'roomLivePerf/core/revision'))).val(),0)
+})
 test('production repository uses authenticated REST, reconciles lost ACK, archives and checks out atomically',async()=>{
  const token=createMockUserToken({sub:'worker'},'demo-room-live-perf')
  // The production writer also accepts a database URL with an emulator namespace query.

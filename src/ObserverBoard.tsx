@@ -2,8 +2,9 @@ import { useState } from 'react'
 import type { ObserverSnapshot } from './store-model'
 import {Countdown,useBoardClock} from './LiveClock'
 
+const emptyRooms:ObserverSnapshot['rooms']=[]
 export default function ObserverBoard({snapshot,onLogout}:{snapshot:ObserverSnapshot;onLogout:()=>void}){
-  const now=useBoardClock(snapshot.rooms??[])
+  const now=useBoardClock(snapshot.rooms??emptyRooms)
   const [shopTab,setShopTab]=useState('all')
   const [detailId,setDetailId]=useState<string|null>(null)
   const detail=(snapshot.rooms??[]).find(room=>room.uid===detailId)??null

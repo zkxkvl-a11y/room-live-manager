@@ -759,11 +759,11 @@ export default function App() {
     if(checkoutPendingRef.current)return
     checkoutPendingRef.current=true
     setCheckoutSaving(true)
-    const roomUid=checkout, method=payMethod, amount=Number(payAmount), at=Date.now()
+    const roomUid=checkout, method=payMethod, amount=Number(payAmount), at=Date.now(),expected=roomToken(store,checkout,true)
     const manager=payManager.trim(), memo=payMemo.trim(), wari=payWari.trim(), wt=payWt.trim()
     const paymentId=crypto.randomUUID()
     if(perfRepository.current){
-      void enqueueWrite(()=>perfRepository.current!.finance(previous=>applyCheckout(previous,{paymentId,roomUid,method,amount,at,manager,memo,wari,wt}),paymentId))
+      void enqueueWrite(()=>perfRepository.current!.finance(previous=>{requireRoom(previous,roomUid,expected,true);return applyCheckout(previous,{paymentId,roomUid,method,amount,at,manager,memo,wari,wt})},paymentId))
         .then(()=>{setCheckout(null);setDetail(null);setPayMethod(null);setPayAmount('')})
         .catch(error=>{setRemoteError('결제 저장 실패: '+String(error))})
         .finally(()=>{checkoutPendingRef.current=false;setCheckoutSaving(false)})
@@ -798,7 +798,9 @@ export default function App() {
         const result=await runTransaction(roomLiveRef,current=>{
           if(current===null)return
           const previous=normalizeRemote(current as Store)
-          return applyCheckout(previous,{paymentId,roomUid,method,amount,at,manager,memo,wari,wt})
+          requireRoom(previous,roomUid,expected,true)
+          const next=applyCheckout(previous,{paymentId,roomUid,method,amount,at,manager,memo,wari,wt})
+          return next?firebaseSafe(next):undefined
         },{applyLocally:false})
         if(!result.committed){notify('이미 마감됐거나 다른 사용자가 방 상태를 변경했습니다. 최신 상태를 확인해 주세요.');return}
         setCheckout(null);setDetail(null);setPayMethod(null);setPayAmount('');setPayManager('');setPayMemo('')
