@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import {useClock} from './LiveClock'
 import type { Room } from './store-model'
 import { ref, set, remove } from 'firebase/database'
 import { database } from './firebase'
@@ -27,7 +28,8 @@ function read(uid:string):Preferences{
   try{const raw=localStorage.getItem(storageKey(uid));if(raw){const p=JSON.parse(raw) as Partial<Preferences>;return {enabled:p.enabled===true,shopIds:Array.isArray(p.shopIds)?p.shopIds.filter((x):x is string=>typeof x==='string'):[],ten:p.ten!==false,five:p.five!==false}}}catch{}
   return {enabled:false,shopIds:[],ten:true,five:true}
 }
-export default function RoomAlerts({uid,shops,groups,rooms,now,show,onClose}:{uid:string;shops:Shop[];groups:Group[];rooms:Room[];now:number;show:boolean;onClose:()=>void}){
+export default function RoomAlerts({uid,shops,groups,rooms,show,onClose}:{uid:string;shops:Shop[];groups:Group[];rooms:Room[];show:boolean;onClose:()=>void}){
+  const now=useClock()
   const [prefs,setPrefs]=useState<Preferences>(()=>read(uid))
   const [message,setMessage]=useState('')
   const seen=useRef(new Set<string>())

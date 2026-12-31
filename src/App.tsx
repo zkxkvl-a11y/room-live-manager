@@ -1,11 +1,19 @@
+import {roomToken,assignmentToken,requireRoom,requireAssignments} from './services/command-guards'
+import {retrySafe} from './services/retry-safe'
 import {parseAttendance,arrivalTimestamp,type ImportRow} from './attendance-import'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useMemo } from 'react'
+import {Countdown,useBoardClock} from './LiveClock'
+import {createWriteQueue,createSnapshotCache,recordAttempt} from './services/performance'
 import './App.css'
 import RoomAlerts from './RoomAlerts'
 import ObserverBoard from './ObserverBoard'
 import type { FormEvent, MouseEvent } from 'react'
 import { onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, type User } from 'firebase/auth'
-import { onValue, runTransaction, ref, set, remove } from 'firebase/database'
+import { onValue, runTransaction as firebaseRunTransaction, ref, set, remove } from 'firebase/database'
+import {createRemoteWriter} from './services/perf/remote-write'
+import {createPerfRepository,type PerfControl} from './services/perf/repository'
+import {PERF_ROOT,recordDay} from './services/perf/model'
+import type {ArchivedRecord} from './services/perf/model'
 import { auth, database, roomLiveRef, ADMIN_UID } from './firebase'
 import { loginEmailFromInput, staffEmailFromId } from './staff-login'
 
@@ -56,21 +64,33 @@ export default function App() {
   const [loginId, setLoginId] = useState('')
   const [loginPassword, setLoginPassword] = useState('')
   const [loginBusy, setLoginBusy] = useState(false)
-  const localInitial = useRef<Store>(read())
+  const localInitial = useRef<Store>(store)
   const readyRef = useRef(false)
-  const transactionQueue = useRef<Promise<unknown>>(Promise.resolve())
   const [pendingWrites,setPendingWrites]=useState(0)
-  const [,setLastWriteMs]=useState<number|null>(null)
-  const pendingWritesRef=useRef(0)
-  const enqueueWrite=(operation:()=>Promise<void>)=>{
-    pendingWritesRef.current+=1
-    setPendingWrites(pendingWritesRef.current)
-    const wrapped=async()=>{const started=performance.now();try{await operation()}finally{setLastWriteMs(Math.round(performance.now()-started));pendingWritesRef.current=Math.max(0,pendingWritesRef.current-1);setPendingWrites(pendingWritesRef.current)}}
-    transactionQueue.current=transactionQueue.current.then(wrapped,wrapped)
-  }
+  const [writeQueue]=useState(()=>createWriteQueue(setPendingWrites))
+  const enqueueWrite=<T,>(operation:()=>Promise<T>)=>writeQueue.enqueue(operation)
+  const [snapshotCache]=useState(()=>createSnapshotCache(value=>{
+    try{localStorage.setItem('room-live-v1',JSON.stringify(value))}catch{/* Server remains authoritative. */}
+  }))
+  useEffect(()=>{const flush=()=>snapshotCache.flush();window.addEventListener('pagehide',flush);return()=>{window.removeEventListener('pagehide',flush);snapshotCache.cancel()}},[snapshotCache])
   const checkoutPendingRef=useRef(false)
   const [checkoutSaving,setCheckoutSaving]=useState(false)
   const [v2Active,setV2Active]=useState(false)
+  const [perfControl,setPerfControl]=useState<PerfControl|null>(null)
+  const [controlLoaded,setControlLoaded]=useState(false)
+  const perfActive=perfControl?.mode==='perf'
+  const perfRepository=useRef<ReturnType<typeof createPerfRepository>|null>(null)
+  const perfState=useRef<Store|null>(null)
+  const perfArchive=useRef<ArchivedRecord[]>([])
+  const projectionCache=useRef<Record<string,string>>({})
+  async function runTransaction(target:Parameters<typeof firebaseRunTransaction>[0],updater:Parameters<typeof firebaseRunTransaction>[1],options?:Parameters<typeof firebaseRunTransaction>[2]){
+    const repository=perfRepository.current
+    if(repository&&(target.toString()===roomLiveRef.toString()||target.toString()===ref(database,OPERATIONS_PATH).toString())){
+      return repository.mutate(value=>updater(value) as Store|undefined,writeQueue.active?.id)
+    }
+    return firebaseRunTransaction(target,value=>{if(writeQueue.active)recordAttempt(writeQueue.active.id);return updater(value)},options)
+  }
+
   const v2OperationsRef=useRef<Store|null>(null)
   const v2PaymentsRef=useRef<Payment[]>([])
   // Firebase Realtime Database rejects undefined anywhere in a transaction payload.
@@ -93,10 +113,11 @@ export default function App() {
         if(!result.committed)throw Error('서버에 저장되지 않았습니다.')
       }catch(error){const message='저장 실패: '+(error instanceof Error?error.message:String(error));setRemoteError(message);notify(message)}
     }
-    enqueueWrite(operation)
+    void enqueueWrite(operation)
   }
   function setLedger(update:(previous:Store)=>Store){
     if(!isAdmin||!readyRef.current)return
+    if(perfRepository.current){void enqueueWrite(()=>perfRepository.current!.finance(update)).catch(error=>setRemoteError('장부 수정 실패: '+String(error)));return}
     if(!v2Active){setStore(update);return}
     const requestedBy=auth.currentUser?.uid
     const operation=async()=>{
@@ -111,9 +132,9 @@ export default function App() {
         if(!result.committed)throw Error('장부 수정이 저장되지 않았습니다.')
       }catch(error){setRemoteError('장부 수정 실패: '+String(error))}
     }
-    transactionQueue.current=transactionQueue.current.then(operation,operation)
+    void enqueueWrite(operation)
   }
-  const [now, setNow] = useState(Date.now())
+  const now = useBoardClock(store.rooms)
   const [page, setPage] = useState<'rooms' | 'attendance' | 'logs' | 'payments' | 'settings'>('rooms')
   const [detail, setDetail] = useState<string | null>(null)
   const [resetTimeRoom,setResetTimeRoom]=useState<string|null>(null)
@@ -151,6 +172,7 @@ export default function App() {
   const [bulkRaw,setBulkRaw]=useState('')
   const [bulkDay,setBulkDay]=useState('')
   const [bulkRows,setBulkRows]=useState<ImportRow[]>([])
+  const bulkBaseline=useRef(new Map<string,string>())
   const [bulkError,setBulkError]=useState('')
   const [bulkBusy,setBulkBusy]=useState(false)
   const bulkLock=useRef(false)
@@ -177,7 +199,6 @@ export default function App() {
   const hold = useRef<ReturnType<typeof setTimeout> | null>(null)
   const held = useRef(false)
   const tap = useRef<{ room: string; time: number } | null>(null)
-  useEffect(() => { const interval = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(interval) }, [])
   useEffect(()=>{
     return onAuthStateChanged(auth,user=>{
       readyRef.current=false
@@ -192,41 +213,59 @@ export default function App() {
     return onValue(ref(database,'roomLiveV2/config/active'),snapshot=>setV2Active(snapshot.val()===true),
       error=>setRemoteError('V2 설정 확인 실패: '+error.message))
   },[account,role])
+  useEffect(()=>{
+    setControlLoaded(false);setPerfControl(null)
+    if(!account||role==='pending')return
+    return onValue(ref(database,PERF_ROOT+'/control'),snapshot=>{
+      setPerfControl(snapshot.val() as PerfControl|null);setControlLoaded(true)
+    },error=>{
+      // Before compatibility rules are deployed this optional path is inaccessible.
+      if((error as Error & {code?:string}).code==='PERMISSION_DENIED'){setControlLoaded(true);return}
+      setRemoteError('데이터 모드 확인 실패: '+error.message)
+    })
+  },[account,role])
   useEffect(()=>{if((!isAdmin&&page==='settings')||(role==='observer'&&page!=='rooms'))setPage('rooms')},[isAdmin,page,role])
   useEffect(()=>{
-    if(!account||role!=='observer')return
+    if(!account||role!=='observer'||!controlLoaded)return
     setRemoteState('loading')
-    const unsubscribe=onValue(ref(database,'roomLiveObserver'),snapshot=>{
+    const unsubscribe=onValue(ref(database,perfActive?PERF_ROOT+'/core/observer':'roomLiveObserver'),snapshot=>{
       const value=snapshot.val() as ObserverSnapshot|null
       setObserverData(value)
       setRemoteState(value?'ready':'empty')
     },error=>{setRemoteState('error');setRemoteError('옵저버 현황 조회 실패: '+error.message)})
     return unsubscribe
-  },[account,role])
+  },[account,role,controlLoaded,perfActive])
   useEffect(()=>{
-    if(!isAdmin||v2Active||remoteState!=='ready')return
+    if(!isAdmin||v2Active||perfActive||remoteState!=='ready')return
     const rooms:ObserverRoom[]=store.rooms.map(r=>{
       const group=(store.groups??[]).find(g=>g.id===r.groupId)
       return {uid:r.uid??r.id,name:r.id,shop:(store.shops??[]).find(sh=>sh.id===group?.shopId)?.name??'',group:group?.name??'',started:r.started??null,ends:r.ends??null,headcount:r.headcount??r.tags.length,staffNames:r.tags.map(id=>(store.attendance??[]).find(h=>h.id===id)?.name??id),memo:r.memo??'',cleaning:Boolean(r.cleaning)}
     })
     const waitingNames=(store.attendance??[]).filter(h=>h.working&&!h.archivedAt&&!store.rooms.some(r=>r.tags.includes(h.id))).map(h=>h.name)
-    // A separate, deliberately minimal read-only projection: no names, payments or logs.
-    void set(ref(database,'roomLiveObserver'),{rooms,waitingNames,updatedAt:Date.now()}).catch(error=>setRemoteError('현황 공유 갱신 실패: '+String(error)))
-  },[isAdmin,store,remoteState,v2Active])
+    const fingerprint=JSON.stringify({rooms,waitingNames})
+    if(projectionCache.current.observer===fingerprint)return
+    projectionCache.current.observer=fingerprint
+    void set(ref(database,'roomLiveObserver'),{rooms,waitingNames,updatedAt:Date.now()}).catch(error=>{delete projectionCache.current.observer;setRemoteError('현황 공유 갱신 실패: '+String(error))})
+  },[isAdmin,store,remoteState,v2Active,perfActive])
   useEffect(()=>{
-    if(!isAdmin||v2Active||remoteState!=='ready'||!readyRef.current)return
+    if(!isAdmin||v2Active||perfActive||remoteState!=='ready'||!readyRef.current)return
     // Publish a strictly allowlisted view whenever the admin receives an updated store.
     // This is a projection, not a source of truth or a security cutover.
     const view=workerViewOf(store)
-    void set(ref(database,'roomLiveV2/workerView'),view).catch(error=>
-      setRemoteError('실무자 조회 데이터 동기화 실패: '+String(error)))
-  },[isAdmin,store,remoteState,v2Active])
+    const fingerprint=JSON.stringify(view)
+    if(projectionCache.current.worker===fingerprint)return
+    projectionCache.current.worker=fingerprint
+    void set(ref(database,'roomLiveV2/workerView'),view).catch(error=>{delete projectionCache.current.worker;setRemoteError('실무자 조회 데이터 동기화 실패: '+String(error))})
+  },[isAdmin,store,remoteState,v2Active,perfActive])
   useEffect(()=>{
-    if(!isAdmin||v2Active||remoteState!=='ready'||!readyRef.current)return
+    if(!isAdmin||v2Active||perfActive||remoteState!=='ready'||!readyRef.current)return
     // Stage finance from the same authoritative stream used by the administrator.
     // Do not promote V2 to the live ledger here: workers still write to roomLive.
     const financeRef=ref(database,'roomLiveV2/finance')
     const finance={payments:store.payments,sessions:store.sessions}
+    const fingerprint=JSON.stringify(finance)
+    if(projectionCache.current.finance===fingerprint)return
+    projectionCache.current.finance=fingerprint
     void runTransaction(financeRef,current=>{
       if(current===null)return
       // Never overwrite a newer snapshot with an older event arriving out of order.
@@ -243,13 +282,25 @@ export default function App() {
       return finance
     },{applyLocally:false}).then(result=>{
       if(!result.committed)setSystemWarning('V2 장부 갱신 보류: 기존 V2 결제에 원본에 없는 ID가 있습니다. 관리자 대조 필요')
-    }).catch(error=>setSystemWarning('V2 장부 동기화 실패: '+String(error)))
-  },[isAdmin,store,remoteState,v2Active])
+    }).catch(error=>{delete projectionCache.current.finance;setSystemWarning('V2 장부 동기화 실패: '+String(error))})
+  },[isAdmin,store,remoteState,v2Active,perfActive])
   useEffect(()=>{
-    if(!account||role==='pending'||role==='observer')return
+    if(!account||role==='pending'||role==='observer'||!controlLoaded)return
     setRemoteError('')
     readyRef.current=false
     setRemoteState('loading')
+    if(perfActive&&perfControl){
+      if(perfControl.status!=='ready'){setRemoteState('error');setRemoteError('데이터 전환 중입니다. 잠시 후 다시 연결됩니다.');return}
+      const repository=createPerfRepository(database,account.uid,perfControl.epoch,error=>setRemoteError('실시간 동기화: '+String(error)),createRemoteWriter(database.app.options.databaseURL!,async()=>{if(auth.currentUser?.uid!==account.uid)throw Error('로그인 상태가 변경되었습니다.');return auth.currentUser.getIdToken()}),!!isAdmin)
+      perfRepository.current=repository
+      const unsubscribe=repository.subscribe(data=>{
+        perfState.current=data
+        readyRef.current=true;setRemoteState('ready')
+        setStoreState(repository.merge(data,perfArchive.current))
+      })
+      return()=>{readyRef.current=false;unsubscribe();repository.close();if(perfRepository.current===repository)perfRepository.current=null;perfState.current=null;perfArchive.current=[]}
+    }
+    if(perfControl?.status==='frozen'){setRemoteState('error');setRemoteError('데이터 전환 중입니다. 잠시 후 다시 연결됩니다.');return}
     if(v2Active){
       // Preserve local backups during migration; never erase them on a feature-flag change.
       v2OperationsRef.current=null
@@ -287,11 +338,21 @@ export default function App() {
           if(previous)localStorage.setItem('room-live-precloud-backup-v1',previous)
         }
         setStoreState(data);setRemoteState('ready')
-        if(isAdmin)localStorage.setItem('room-live-v1',JSON.stringify(data))
+        if(isAdmin)snapshotCache.schedule(data)
       }else setRemoteState('empty')
     },error=>{readyRef.current=false;setRemoteState('error');setRemoteError(error.message)})
     return ()=>{readyRef.current=false;unsubscribe()}
-  },[account,role,v2Active,isAdmin])
+  },[account,role,v2Active,isAdmin,controlLoaded,perfControl,perfActive,snapshotCache])
+  useEffect(()=>{
+    const repository=perfRepository.current
+    perfArchive.current=[]
+    if(!perfActive||!repository)return
+    if(page!=='logs'&&!attendanceTc){if(perfState.current)setStoreState(repository.merge(perfState.current,[]));return}
+    return repository.watchArchive(recordDay(now),records=>{
+      perfArchive.current=records
+      if(perfState.current)setStoreState(repository.merge(perfState.current,records))
+    },attendanceTc?['attendanceShifts','visits']:['roomHistory'],attendanceTc??undefined)
+  },[perfActive,perfControl,page,attendanceTc,recordDay(now)])
   useEffect(()=>{
     if(!account||isAdmin)return
     const unsub=onValue(ref(database,'roomLiveAccess/'+account.uid),snapshot=>{
@@ -376,11 +437,11 @@ export default function App() {
     if(!original){setCollectId(null);return}
     if(!confirmed){askConfirm('미수 회수','미수 '+original.amount.toLocaleString('ko-KR')+'원을 '+collectMethod+'으로 전액 회수할까요?',()=>collectUnpaid(true),false);return}
     const at=Date.now(),method=collectMethod,note=collectNote.trim(),id=collectId
-    setLedger(previous=>{
+    setLedger(retrySafe((previous,retry)=>{
       const current=previous.payments.find(p=>p.id===id&&p.method==='미수')
       if(!current)return previous
-      return {...previous,payments:previous.payments.map(p=>p.id===id?{...p,method,correctedAt:at,correctionNote:'미수 회수: '+(note||'전액 회수')}:p),logs:[{id:crypto.randomUUID(),at,room:current.room,roomUid:current.roomUid,action:'미수 전액 회수 · '+method+' · '+current.amount+'원'+(note?' · '+note:'')},...previous.logs]}
-    })
+      return {...previous,payments:previous.payments.map(p=>p.id===id?{...p,method,correctedAt:at,correctionNote:'미수 회수: '+(note||'전액 회수')}:p),logs:[{id:retry.uuid(),at,room:current.room,roomUid:current.roomUid,action:'미수 전액 회수 · '+method+' · '+current.amount+'원'+(note?' · '+note:'')},...previous.logs]}
+    }))
     setCollectId(null);setCollectMethod(null);setCollectNote('')
   }
   async function login(event:FormEvent<HTMLFormElement>){
@@ -403,7 +464,7 @@ export default function App() {
   const roomKey=(r:Room)=>r.uid??r.id
   const roomName=(uid:string)=>store.rooms.find(r=>roomKey(r)===uid)?.id??uid
   const sameRoom=(x:{room:string;roomUid?:string},uid:string)=>x.roomUid?x.roomUid===uid:x.room===roomName(uid)
-  const attendance=(store.attendance??[]).filter(h=>!h.archivedAt)
+  const attendance=useMemo(()=>(store.attendance??[]).filter(h=>!h.archivedAt),[store.attendance])
   const attendanceTeams=store.attendanceTeams??[]
   const attendanceStatus=(h:typeof attendance[number])=>!h.working&&(h.arrivalAt!=null||h.arrivalPlanned)?'arriving':h.working?'waiting':'absent'
   const visibleAttendance=(attendanceTab==='all'?attendance:attendance.filter(h=>h.teamId===attendanceTab)).slice().sort((a,b)=>{
@@ -440,7 +501,7 @@ export default function App() {
     const names=bulkRows.map(r=>r.name.trim())
     if(bulkRows.some(r=>r.error||!r.name.trim()||(r.time&&!/^(2[0-3]|0[0-3]):(00|30)$/.test(r.time)))||new Set(names).size!==names.length){setBulkError('잘못된 시간 또는 중복 이름을 수정해 주세요.');return}
     const rows=bulkRows.map(r=>({...r,name:r.name.trim()}))
-    const baseline=new Map(attendance.map(h=>[h.id,JSON.stringify([h.arrivalAt??null,h.arrivalPlanned??false,h.arrivalDate??null])]))
+    const baseline=bulkBaseline.current
     const requestedBy=auth.currentUser?.uid
     bulkLock.current=true;setBulkBusy(true);setBulkError('')
     const operation=async()=>{
@@ -462,7 +523,7 @@ export default function App() {
       },{applyLocally:false})
       if(!result.committed)throw Error('등록이 저장되지 않았습니다.')
     }
-    try{await(transactionQueue.current=transactionQueue.current.then(operation,operation));setBulkOpen(false);notify('출근 예정 일괄 등록 완료')}
+    try{await(enqueueWrite(operation));setBulkOpen(false);notify('출근 예정 일괄 등록 완료')}
     catch(error){setBulkError(error instanceof Error?error.message:String(error))}
     finally{bulkLock.current=false;setBulkBusy(false)}
   }
@@ -492,8 +553,9 @@ export default function App() {
   }
   function moveActiveRoom(sourceId:string,targetId:string){
     if(!canOperate||!readyRef.current){notify('서버 연결 또는 수정 권한을 확인해 주세요.');return}
-    const at=Date.now()
-    setStore(previous=>{
+    const at=Date.now(),expected=roomToken(store,sourceId,true)
+    setStore(retrySafe((previous,retry)=>{
+      requireRoom(previous,sourceId,expected,true)
       const source=previous.rooms.find(r=>roomKey(r)===sourceId)
       const target=previous.rooms.find(r=>roomKey(r)===targetId)
       const groupShop=(room:Room)=>previous.groups?.find(g=>g.id===room.groupId)?.shopId
@@ -507,9 +569,9 @@ export default function App() {
       return {...previous,
         rooms:previous.rooms.map(r=>roomKey(r)===sourceId?{...r,started:null,ends:null,tags:[],wingPair:undefined,headcount:0,runStartedAt:undefined,memo:''}:roomKey(r)===targetId?{...r,started:source.started,ends:source.ends,tags:[...source.tags],wingPair:source.wingPair,headcount:source.headcount??0,runStartedAt:source.runStartedAt??source.started??undefined,memo:source.memo??''}:r),
         visits:previous.visits.map(v=>v.exited===null&&matches(v,sourceId)?{...v,room:target.id,roomUid:targetId}:v),
-        sessions:activeSession?previous.sessions.map(x=>x.id===activeSession.id?{...x,room:target.id,roomUid:targetId}:x):[{id:crypto.randomUUID(),room:target.id,roomUid:targetId,started:source.runStartedAt??source.started,ended:null},...previous.sessions],
-        logs:[{id:crypto.randomUUID(),at,room:target.id,roomUid:targetId,action:source.id+' → '+target.id+' 방 이동'},...previous.logs]}
-    })
+        sessions:activeSession?previous.sessions.map(x=>x.id===activeSession.id?{...x,room:target.id,roomUid:targetId}:x):[{id:retry.uuid(),room:target.id,roomUid:targetId,started:source.runStartedAt??source.started,ended:null},...previous.sessions],
+        logs:[{id:retry.uuid(),at,room:target.id,roomUid:targetId,action:source.id+' → '+target.id+' 방 이동'},...previous.logs]}
+    }))
     setRoomMove(null);setRoomMoveTarget('');setDetail(null);setChosen([])
   }
   function updateRoomStartTime(id:string,value:string){
@@ -520,7 +582,7 @@ export default function App() {
     const todayUtc=Date.UTC(kstNow.getUTCFullYear(),kstNow.getUTCMonth(),kstNow.getUTCDate(),hour,minute)-9*3600000
     const newStart=todayUtc>at?todayUtc-86400000:todayUtc
     if(at-newStart>86400000){notify('최근 24시간 이내의 시작 시간만 지정할 수 있습니다.');return}
-    setStore(previous=>{
+    setStore(retrySafe((previous,retry)=>{
       const room=previous.rooms.find(r=>roomKey(r)===id)
       if(!room||room.started===null||room.ends===null||room.cleaning)return previous
       const open=previous.sessions.filter(x=>x.ended===null&&(x.roomUid?x.roomUid===id:x.room===room.id))
@@ -530,37 +592,39 @@ export default function App() {
       return {...previous,
         rooms:previous.rooms.map(r=>roomKey(r)===id?{...r,started:newStart,ends:r.ends===null?null:r.ends+delta}:r),
         sessions:previous.sessions.map(x=>x.id===openSession.id?{...x,started:newStart}:x),
-        logs:[{id:crypto.randomUUID(),at,room:room.id,roomUid:id,action:'시작 시간 수정 '+new Date(room.started).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit',timeZone:'Asia/Seoul'})+' → '+value},...previous.logs]}
-    })
+        logs:[{id:retry.uuid(),at,room:room.id,roomUid:id,action:'시작 시간 수정 '+new Date(room.started).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit',timeZone:'Asia/Seoul'})+' → '+value},...previous.logs]}
+    }))
     setStartTimeEdit(null)
   }
   function finishRoom(id:string){
+    const expected=roomToken(store,id,true)
     if(!canOperate||!readyRef.current){notify('서버 연결 상태를 확인한 뒤 다시 시도해 주세요.');return}
     const requestedBy=auth.currentUser?.uid
     const operation=async()=>{
       if(!requestedBy||auth.currentUser?.uid!==requestedBy||!readyRef.current){notify('로그인 또는 연결 상태를 확인해 주세요.');return}
       try{
         const target=v2Active?ref(database,OPERATIONS_PATH):roomLiveRef
-        const result=await runTransaction(target,current=>{
+        const result=await runTransaction(target,retrySafe((current,retry)=>{
           if(current===null)return
           const previous=normalizeRemote(v2Active?{...current,payments:v2PaymentsRef.current} as Store:current as Store)
+          requireRoom(previous,id,expected,true)
           const room=previous.rooms.find(r=>(r.uid??r.id)===id)
           if(!room||room.cleaning)return
           // A room may have legacy duplicate open sessions, or only headcount/staff
           // without a started timer. Neither should prevent completing the run.
           const hasActivity=room.started!==null||room.ends!==null||(room.headcount??0)>0||room.tags.length>0||room.runStartedAt!==undefined
           if(!hasActivity)return
-          const at=Date.now()
-          const history=captureRoomHistory(previous,id,at,'finish')
+          const at=retry.at
+          const history=captureRoomHistory(previous,id,at,'finish',retry.uuid())
           const next:Store={...previous,
             roomHistory:history?[history,...(previous.roomHistory??[])]:previous.roomHistory,
             rooms:previous.rooms.map(r=>(r.uid??r.id)===id?{...r,started:null,ends:null,tags:[],headcount:0,runStartedAt:undefined,cleaning:true,memo:''}:r),
             visits:previous.visits.map(v=>v.exited===null&&(v.roomUid?v.roomUid===id:v.room===room.id)?{...v,exited:at}:v),
             sessions:previous.sessions.map(x=>x.ended===null&&(x.roomUid?x.roomUid===id:x.room===room.id)?{...x,ended:at}:x),
-            logs:[{id:crypto.randomUUID(),at,room:room.id,roomUid:id,action:'마무리 · 청소대기중'},...previous.logs]
+            logs:[{id:retry.uuid(),at,room:room.id,roomUid:id,action:'마무리 · 청소대기중'},...previous.logs]
           }
           return firebaseSafe(v2Active?toOperations(next):next)
-        },{applyLocally:false})
+        }),{applyLocally:false})
         if(!result.committed){notify('마무리되지 않았습니다. 이미 청소대기중이거나 진행 중인 내역이 없는지 확인해 주세요.');return}
         setDetail(null);setAdjust(null);setChosen([]);setPage('rooms');setRemoteError('')
       }catch(error){
@@ -569,20 +633,21 @@ export default function App() {
         notify('마무리 저장 실패: '+message)
       }
     }
-    transactionQueue.current=transactionQueue.current.then(operation,operation)
+    void enqueueWrite(operation)
   }
   function clearCleaning(id:string){
     if(!canOperate||!readyRef.current)return
-    setStore(previous=>{
+    setStore(retrySafe((previous,retry)=>{
       const room=previous.rooms.find(r=>(r.uid??r.id)===id)
       if(!room?.cleaning)return previous
       return {...previous,rooms:previous.rooms.map(r=>(r.uid??r.id)===id?{...r,cleaning:false,started:null,ends:null,tags:[],headcount:0,runStartedAt:undefined,memo:''}:r),
-        logs:[{id:crypto.randomUUID(),at:Date.now(),room:room.id,roomUid:id,action:'청소 완료 · 빈방'},...previous.logs]}
-    })
+        logs:[{id:retry.uuid(),at:retry.at,room:room.id,roomUid:id,action:'청소 완료 · 빈방'},...previous.logs]}
+    }))
   }
   function cancelRoom(id:string,confirmed=false) {
     if(!canOperate||!readyRef.current)return
     if(!confirmed){askConfirm('진행삭제','결제 없이 방을 종료하고 진행 기록만 남길까요?',()=>cancelRoom(id,true));return}
+    const expected=roomToken(store,id,true)
     const at=Date.now(),logId=crypto.randomUUID(),requestedBy=auth.currentUser?.uid
     const operation=async()=>{
       if(!requestedBy||auth.currentUser?.uid!==requestedBy||!readyRef.current)return
@@ -591,6 +656,7 @@ export default function App() {
         const result=await runTransaction(target,current=>{
           if(!current)return
           const previous=normalizeRemote(v2Active?{...current,payments:v2PaymentsRef.current} as Store:current as Store)
+          requireRoom(previous,id,expected,true)
           const next=applyCancelRoom(previous,id,at,logId)
           return next?firebaseSafe(v2Active?toOperations(next):next):undefined
         },{applyLocally:false})
@@ -598,7 +664,7 @@ export default function App() {
         setDetail(null);setCheckout(null);setAdjust(null)
       }catch(error){const message=error instanceof Error?error.message:String(error);setRemoteError('진행삭제 실패: '+message);notify('진행삭제 저장 실패: '+message)}
     }
-    transactionQueue.current=transactionQueue.current.then(operation,operation)
+    void enqueueWrite(operation)
   }
   const touchStart = useRef<{ x: number; y: number } | null>(null)
   function changeTime(id: string, minutes: number) {
@@ -657,22 +723,22 @@ export default function App() {
       if(!requestedBy||auth.currentUser?.uid!==requestedBy||!readyRef.current)return
       try{
         const target=v2Active?ref(database,OPERATIONS_PATH):roomLiveRef
-        const result=await runTransaction(target,current=>{
+        const result=await runTransaction(target,retrySafe((current,retry)=>{
           if(!current)return
           const previous=normalizeRemote(v2Active?{...current,payments:v2PaymentsRef.current} as Store:current as Store)
           const room=previous.rooms.find(r=>roomKey(r)===id)
-          if(!room||room.cleaning||room.started===null||room.ends===null||room.ends>Date.now())return
-          const end=Date.now()+3600000
+          if(!room||room.cleaning||room.started===null||room.ends===null||room.ends>retry.at)return
+          const end=retry.at+3600000
           const next={...previous,
             rooms:previous.rooms.map(r=>roomKey(r)===id?{...r,ends:end}:r),
             logs:[{id:logId,at,room:room.id,roomUid:id,action:'시간 종료 후 연장 · 남은 시간 60분'},...previous.logs]
           }
           return firebaseSafe(v2Active?toOperations(next):next)
-        },{applyLocally:false})
+        }),{applyLocally:false})
         if(!result.committed)notify('이미 연장되었거나 방 상태가 변경되었습니다.')
       }catch(error){notify('시간 연장 실패: '+String(error))}
     }
-    transactionQueue.current=transactionQueue.current.then(operation,operation)
+    void enqueueWrite(operation)
   }
   function start(id: string) {
     const at=Date.now(),sessionId=crypto.randomUUID(),logId=crypto.randomUUID()
@@ -693,9 +759,16 @@ export default function App() {
     if(checkoutPendingRef.current)return
     checkoutPendingRef.current=true
     setCheckoutSaving(true)
-    const roomUid=checkout, method=payMethod, amount=Number(payAmount), at=Date.now()
+    const roomUid=checkout, method=payMethod, amount=Number(payAmount), at=Date.now(),expected=roomToken(store,checkout,true)
     const manager=payManager.trim(), memo=payMemo.trim(), wari=payWari.trim(), wt=payWt.trim()
     const paymentId=crypto.randomUUID()
+    if(perfRepository.current){
+      void enqueueWrite(()=>perfRepository.current!.finance(previous=>{requireRoom(previous,roomUid,expected,true);return applyCheckout(previous,{paymentId,roomUid,method,amount,at,manager,memo,wari,wt})},paymentId))
+        .then(()=>{setCheckout(null);setDetail(null);setPayMethod(null);setPayAmount('')})
+        .catch(error=>{setRemoteError('결제 저장 실패: '+String(error))})
+        .finally(()=>{checkoutPendingRef.current=false;setCheckoutSaving(false)})
+      return
+    }
     if(v2Active){
       const operation=async()=>{
         try{
@@ -717,7 +790,7 @@ export default function App() {
         }catch(error){setRemoteError('결제 요청 실패: '+String(error));notify('결제 요청 실패. 저장 여부를 확인한 뒤 다시 시도하세요.')}
         finally{checkoutPendingRef.current=false;setCheckoutSaving(false)}
       }
-      transactionQueue.current=transactionQueue.current.then(operation,operation)
+      void enqueueWrite(operation)
       return
     }
     const operation=async()=>{
@@ -725,14 +798,16 @@ export default function App() {
         const result=await runTransaction(roomLiveRef,current=>{
           if(current===null)return
           const previous=normalizeRemote(current as Store)
-          return applyCheckout(previous,{paymentId,roomUid,method,amount,at,manager,memo,wari,wt})
+          requireRoom(previous,roomUid,expected,true)
+          const next=applyCheckout(previous,{paymentId,roomUid,method,amount,at,manager,memo,wari,wt})
+          return next?firebaseSafe(next):undefined
         },{applyLocally:false})
         if(!result.committed){notify('이미 마감됐거나 다른 사용자가 방 상태를 변경했습니다. 최신 상태를 확인해 주세요.');return}
         setCheckout(null);setDetail(null);setPayMethod(null);setPayAmount('');setPayManager('');setPayMemo('')
       }catch(error){setRemoteError('결제 저장 실패: '+String(error));notify('결제 저장 실패. 저장 결과를 확인한 후 다시 시도해 주세요.')}
       finally{checkoutPendingRef.current=false;setCheckoutSaving(false)}
     }
-    transactionQueue.current=transactionQueue.current.then(operation,operation)
+    void enqueueWrite(operation)
   }
   function setWingPair(roomId:string){
     if(!canOperate||!readyRef.current)return
@@ -740,7 +815,7 @@ export default function App() {
     if(!room)return
     const pair=chosen.filter(id=>room.tags.includes(id))
     if(pair.length!==2){notify('같은 방의 직원 2명을 선택해 주세요.');return}
-    setStore(previous=>{const latest=previous.rooms.find(r=>roomKey(r)===roomId);if(!latest||!pair.every(id=>latest.tags.includes(id)))throw Error('직원 배치가 변경되었습니다. 다시 선택해 주세요.');return {...previous,rooms:previous.rooms.map(r=>roomKey(r)===roomId?{...r,wingPair:[pair[0],pair[1]] as [string,string]}:r),logs:[{id:crypto.randomUUID(),at:Date.now(),room:latest.id,roomUid:roomId,action:'날개 연결 · '+pair.map(helperName).join(' / ')},...previous.logs]}})
+    setStore(retrySafe((previous,retry)=>{const latest=previous.rooms.find(r=>roomKey(r)===roomId);if(!latest||!pair.every(id=>latest.tags.includes(id)))throw Error('직원 배치가 변경되었습니다. 다시 선택해 주세요.');return {...previous,rooms:previous.rooms.map(r=>roomKey(r)===roomId?{...r,wingPair:[pair[0],pair[1]] as [string,string]}:r),logs:[{id:retry.uuid(),at:retry.at,room:latest.id,roomUid:roomId,action:'날개 연결 · '+pair.map(helperName).join(' / ')},...previous.logs]}}))
     setChosen([])
   }
   function clearWingPair(roomId:string){
@@ -750,8 +825,9 @@ export default function App() {
   function placeMany(ids:string[],destination:string|null){
     const valid=[...new Set(ids)].filter(id=>attendance.some(h=>h.id===id&&h.working))
     if(!valid.length)return
-    const at=Date.now()
-    setStore(s=>{
+    const at=Date.now(),expected=assignmentToken(store,valid)
+    setStore(retrySafe((s,retry)=>{
+      requireAssignments(s,valid,expected)
       const currentValid=destination===null?valid:valid.filter(id=>s.attendance?.some(h=>h.id===id&&h.working&&!h.archivedAt))
       if(currentValid.length!==valid.length)throw Error('출근 상태가 변경된 직원이 있습니다. 다시 선택해 주세요.')
       const target=s.rooms.find(r=>roomKey(r)===destination)
@@ -759,12 +835,12 @@ export default function App() {
       const moves=currentValid.filter(id=>!s.rooms.some(r=>roomKey(r)===destination&&r.tags.includes(id)))
       if(!moves.length)return s
       const logs:Log[]=[]
-      for(const r of s.rooms)for(const tag of r.tags.filter(t=>moves.includes(t)))logs.push({id:crypto.randomUUID(),at,room:r.id,roomUid:roomKey(r),action:helperName(tag)+' 퇴실'})
-      if(target)for(const tag of moves)logs.push({id:crypto.randomUUID(),at,room:target.id,roomUid:roomKey(target),action:helperName(tag)+' 입실'})
+      for(const r of s.rooms)for(const tag of r.tags.filter(t=>moves.includes(t)))logs.push({id:retry.uuid(),at,room:r.id,roomUid:roomKey(r),action:helperName(tag)+' 퇴실'})
+      if(target)for(const tag of moves)logs.push({id:retry.uuid(),at,room:target.id,roomUid:roomKey(target),action:helperName(tag)+' 입실'})
       const autoStart=Boolean(target&&!target.started)
-      if(autoStart&&target)logs.unshift({id:crypto.randomUUID(),at,room:target.id,roomUid:roomKey(target),action:'첫 입실 · 60분 자동 시작'})
-      return {...s,rooms:s.rooms.map(r=>({...r,tags:[...r.tags.filter(t=>!moves.includes(t)),...(roomKey(r)===destination?moves:[])],...(r.wingPair?.some(id=>moves.includes(id))?{wingPair:undefined}:{}),...(autoStart&&roomKey(r)===destination?{started:at,ends:at+3600000}:{})})),visits:[...(target?moves.map(tag=>({id:crypto.randomUUID(),tag,room:target.id,roomUid:roomKey(target),entered:at,exited:null})):[]),...s.visits.map(v=>moves.includes(v.tag)&&v.exited===null?{...v,exited:at}:v)],logs:[...logs,...s.logs],sessions:autoStart&&target?[{id:crypto.randomUUID(),room:target.id,roomUid:roomKey(target),started:at,ended:null},...s.sessions]:s.sessions}
-    })
+      if(autoStart&&target)logs.unshift({id:retry.uuid(),at,room:target.id,roomUid:roomKey(target),action:'첫 입실 · 60분 자동 시작'})
+      return {...s,rooms:s.rooms.map(r=>({...r,tags:[...r.tags.filter(t=>!moves.includes(t)),...(roomKey(r)===destination?moves:[])],...(r.wingPair?.some(id=>moves.includes(id))?{wingPair:undefined}:{}),...(autoStart&&roomKey(r)===destination?{started:at,ends:at+3600000}:{})})),visits:[...(target?moves.map(tag=>({id:retry.uuid(),tag,room:target.id,roomUid:roomKey(target),entered:at,exited:null})):[]),...s.visits.map(v=>moves.includes(v.tag)&&v.exited===null?{...v,exited:at}:v)],logs:[...logs,...s.logs],sessions:autoStart&&target?[{id:retry.uuid(),room:target.id,roomUid:roomKey(target),started:at,ended:null},...s.sessions]:s.sessions}
+    }))
     setChosen([])
     setDetail(null)
   }
@@ -791,7 +867,7 @@ export default function App() {
       }catch(error){const message='소속 변경 실패: '+(error instanceof Error?error.message:String(error));setRemoteError(message);notify(message)}
       finally{setAttendanceTeamSaving(v=>({...v,[personId]:false}))}
     }
-    transactionQueue.current=transactionQueue.current.then(operation,operation)
+    void enqueueWrite(operation)
   }
   function toggleAttendance(id:string,confirmed=false){
     const h=attendance.find(x=>x.id===id);if(!h)return
@@ -800,20 +876,21 @@ export default function App() {
       if(!confirmed){askConfirm('퇴근 확인',h.name+' 님이 방에 배치되어 있습니다. 퇴실 후 퇴근 처리할까요?',()=>toggleAttendance(id,true));return}
     }
     const at=Date.now()
-    setStore(s=>{
+    setStore(retrySafe((s,retry)=>{
       const current=(s.attendance??[]).find(x=>x.id===id)
       if(!current)return s
-      const working=!current.working
+      if(current.working!==h.working)throw Error('출근 상태가 변경되었습니다. 다시 확인해 주세요.')
+      const working=!h.working
       const shifts=s.attendanceShifts??[]
       const open=shifts.some(x=>x.tag===id&&x.clockOut===null)
       return {...s,
         attendance:(s.attendance??[]).map(x=>x.id===id?{...x,working,arrivalAt:null,arrivalPlanned:false,arrivalDate:null}:x),
-        attendanceShifts:working?(open?shifts:[{id:crypto.randomUUID(),tag:id,clockIn:at,clockOut:null},...shifts]):shifts.map(x=>x.tag===id&&x.clockOut===null?{...x,clockOut:at}:x),
+        attendanceShifts:working?(open?shifts:[{id:retry.uuid(),tag:id,clockIn:at,clockOut:null},...shifts]):shifts.map(x=>x.tag===id&&x.clockOut===null?{...x,clockOut:at}:x),
         rooms:working?s.rooms:s.rooms.map(r=>({...r,tags:r.tags.filter(tag=>tag!==id)})),
         visits:working?s.visits:s.visits.map(v=>v.tag===id&&v.exited===null?{...v,exited:at}:v),
-        logs:[{id:crypto.randomUUID(),at,room:'출근부',action:current.name+(working?' 대기 등록':' 퇴근')},...s.logs]
+        logs:[{id:retry.uuid(),at,room:'출근부',action:current.name+(working?' 대기 등록':' 퇴근')},...s.logs]
       }
-    })
+    }))
     setChosen(v=>v.filter(x=>x!==id))
   }
   async function deleteAttendance(id:string){
@@ -841,7 +918,7 @@ export default function App() {
       const saved=normalizeRemote(result.snapshot.val() as Store)
       if(saved.attendance?.some(h=>h.id===id&&!h.archivedAt))throw Error('서버에서 삭제 상태를 확인하지 못했습니다.')
     }
-    try{await (transactionQueue.current=transactionQueue.current.then(operation,operation));setChosen(v=>v.filter(x=>x!==id));(setAttendanceDeleteError(''),setAttendanceDeleteId(null));setRemoteError('')}
+    try{await (enqueueWrite(operation));setChosen(v=>v.filter(x=>x!==id));(setAttendanceDeleteError(''),setAttendanceDeleteId(null));setRemoteError('')}
     catch(error){setAttendanceDeleteError(error instanceof Error?error.message:String(error))}
     finally{attendanceDeleteLock.current=false;setAttendanceDeleting(false)}
   }
@@ -873,7 +950,7 @@ export default function App() {
         if(!result.committed)throw Error('인원수 저장이 완료되지 않았습니다.')
       }catch(error){const message='인원수 변경 실패: '+String(error);setRemoteError(message);notify(message)}
     }
-    transactionQueue.current=transactionQueue.current.then(operation,operation)
+    void enqueueWrite(operation)
   }
   function openHeadcountMenu(event:MouseEvent<HTMLButtonElement>,id:string){
     event.preventDefault();event.stopPropagation()
@@ -887,33 +964,35 @@ export default function App() {
   function outSelectedFromRoom(ids:string[]){
     const unique=[...new Set(ids)]
     if(!unique.length||outBusy||!canOperate||!readyRef.current)return
+    const expected=assignmentToken(store,unique)
     const requestedBy=auth.currentUser?.uid,at=Date.now()
     setOutBusy(true)
     const operation=async()=>{
       try{
         if(!requestedBy||auth.currentUser?.uid!==requestedBy||!readyRef.current)throw Error('로그인 및 서버 연결을 확인해 주세요.')
         const target=v2Active?ref(database,OPERATIONS_PATH):roomLiveRef
-        const result=await runTransaction(target,current=>{
+        const result=await runTransaction(target,retrySafe((current,retry)=>{
           if(!current)return
           const previous=normalizeRemote(v2Active?{...current,payments:v2PaymentsRef.current} as Store:current as Store)
+          requireAssignments(previous,unique,expected)
           const leaving=previous.rooms.flatMap(r=>r.tags.filter(tag=>unique.includes(tag)).map(tag=>({tag,room:r})))
           if(!leaving.length)return
           const ids=leaving.map(x=>x.tag)
-          const logs=leaving.map(({tag,room})=>({id:crypto.randomUUID(),at,room:room.id,roomUid:roomKey(room),action:(previous.attendance?.find(h=>h.id===tag)?.name??tag)+' OUT (방 퇴실)'}))
+          const logs=leaving.map(({tag,room})=>({id:retry.uuid(),at,room:room.id,roomUid:roomKey(room),action:(previous.attendance?.find(h=>h.id===tag)?.name??tag)+' OUT (방 퇴실)'}))
           const next={...previous,
             rooms:previous.rooms.map(r=>({...r,tags:r.tags.filter(tag=>!ids.includes(tag))})),
             visits:previous.visits.map(v=>ids.includes(v.tag)&&v.exited===null?{...v,exited:at}:v),
             logs:[...logs,...previous.logs]
           }
           return firebaseSafe(v2Active?toOperations(next):next)
-        },{applyLocally:false})
+        }),{applyLocally:false})
         if(!result.committed)throw Error('이미 퇴실했거나 변경 내용을 저장하지 못했습니다.')
         setChosen([])
         setRemoteError('')
       }catch(error){const message='OUT 처리 실패: '+String(error);setRemoteError(message);notify(message)}
       finally{setOutBusy(false)}
     }
-    transactionQueue.current=transactionQueue.current.then(operation,operation)
+    void enqueueWrite(operation)
   }
   function roomTap(id: string) {
     if (held.current) { held.current = false; return }
@@ -927,7 +1006,7 @@ export default function App() {
   const selected = store.rooms.find(r => roomKey(r) === detail)
   if(authLoading)return <div className="cloud-gate"><h1>ROOM LIVE</h1><p>로그인 상태 확인 중...</p></div>
   if(!account)return <div className="cloud-gate"><h1>ROOM LIVE</h1><p>{signupMode?'직원 회원가입':'직원 아이디 또는 관리자 이메일로 로그인'}</p><form onSubmit={signupMode?signup:login}>{signupMode&&<label>이름<input required minLength={2} maxLength={40} value={signupName} onChange={e=>setSignupName(e.target.value)}/></label>}<label>아이디{!signupMode?' 또는 관리자 이메일':''}<input type="text" autoCapitalize="none" autoComplete="username" required value={loginId} onChange={e=>setLoginId(e.target.value)}/></label><label>비밀번호<input type="password" minLength={signupMode?12:undefined} autoComplete={signupMode?'new-password':'current-password'} required value={loginPassword} onChange={e=>setLoginPassword(e.target.value)}/></label><button disabled={loginBusy||signupBusy} type="submit">{signupMode?'가입 신청':'로그인'}</button></form><button type="button" onClick={()=>{setSignupMode(!signupMode);setRemoteError('')}}>{signupMode?'로그인으로 돌아가기':'직원 회원가입'}</button>{remoteError&&<p role="alert" className="cloud-error">{remoteError}</p>}</div>
-  if(role==='observer')return observerData?<ObserverBoard snapshot={observerData} now={now} onLogout={()=>{void signOut(auth)}}/>:<div className="cloud-gate"><h1>ROOM LIVE</h1><p>{remoteState==='error'?'조회용 현황을 불러오지 못했습니다.': '조회용 현황을 불러오는 중...'}</p>{remoteError&&<p className="cloud-error">{remoteError}</p>}<button onClick={()=>{void signOut(auth)}}>로그아웃</button></div>
+  if(role==='observer')return observerData?<ObserverBoard snapshot={observerData} onLogout={()=>{void signOut(auth)}}/>:<div className="cloud-gate"><h1>ROOM LIVE</h1><p>{remoteState==='error'?'조회용 현황을 불러오지 못했습니다.': '조회용 현황을 불러오는 중...'}</p>{remoteError&&<p className="cloud-error">{remoteError}</p>}<button onClick={()=>{void signOut(auth)}}>로그아웃</button></div>
   if(role==='pending')return <div className="cloud-gate"><h1>ROOM LIVE</h1><p>가입 신청이 접수되었습니다. 관리자 승인 후 이용할 수 있습니다.</p><button onClick={()=>signOut(auth)}>로그아웃</button></div>
   if(remoteState!=='ready')return <div className="cloud-gate"><h1>ROOM LIVE</h1><p>{remoteState==='empty'?'서버 데이터가 아직 없습니다.':remoteState==='error'?'서버 연결에 실패했습니다.':'실시간 서버 데이터 연결 중...'}</p>{remoteState==='empty'&&isAdmin&&<><p>최초 한 번만 이 휴대폰의 기존 데이터를 서버에 등록합니다. 다른 휴대폰에서는 이 버튼을 누르지 마세요.</p><button onClick={()=>{void importLocal()}}>이 휴대폰 데이터로 서버 시작</button></>}{remoteError&&<p role="alert" className="cloud-error">{remoteError}</p>}<button onClick={()=>signOut(auth)}>로그아웃</button></div>
   return <div className="app">
@@ -937,7 +1016,7 @@ export default function App() {
       <section className="waiting-top" aria-label="대기 인원"><div className="waiting-top-heading"><strong>대기 인원 <small>{waiting.length}명</small> <small>· 출근 중 {arriving.length}명</small></strong><button type="button" onClick={()=>setPage('attendance')}>출근부 관리</button></div><div className="tag-list">{waiting.map(h=><button type="button" key={h.id} className={chosen.includes(h.id)?'picked':''} onClick={()=>setChosen(v=>v.includes(h.id)?v.filter(x=>x!==h.id):[...v,h.id])}>{h.name}{chosen.includes(h.id)&&<small>✓</small>}</button>)}</div>{!waiting.length&&<p className="waiting-empty">대기 인원 없음</p>}{arrivalGroups.length>0&&<div className="arrival-summary">{arrivalGroups.map(([time,names])=><span key={time}>{time} {names.sort((a,b)=>a.localeCompare(b,"ko")).join(", ")} 도착 예정</span>)}</div>}</section>
 
       
-      {shops.filter(sh=>shopTab==='all'||sh.id===shopTab).map(sh=><div className="shop-section" key={sh.id}><div className="shop-divider"><span>{sh.name}</span></div>{editing&&<button className="manage-add" onClick={()=>askInput(sh.name+' 새 묶음 이름','',value=>{const name=value.trim();if(!name)return;if(groups.some(g=>g.shopId===sh.id&&g.name.toLocaleLowerCase()===name.toLocaleLowerCase())){setRemoteError('같은 가게에 이미 있는 묶음 이름입니다.');return}setStore(v=>({...v,groups:[...(v.groups??[]),{id:crypto.randomUUID(),shopId:sh.id,name,layout:[]}]}))})}>+ {sh.name} 묶음 추가</button>}{groups.filter(g=>g.shopId===sh.id).map(g=>{
+      {shops.filter(sh=>shopTab==='all'||sh.id===shopTab).map(sh=><div className="shop-section" key={sh.id}><div className="shop-divider"><span>{sh.name}</span></div>{editing&&<button className="manage-add" onClick={()=>askInput(sh.name+' 새 묶음 이름','',value=>{const name=value.trim();if(!name)return;if(groups.some(g=>g.shopId===sh.id&&g.name.toLocaleLowerCase()===name.toLocaleLowerCase())){setRemoteError('같은 가게에 이미 있는 묶음 이름입니다.');return}setStore(retrySafe((v,retry)=>({...v,groups:[...(v.groups??[]),{id:retry.uuid(),shopId:sh.id,name,layout:[]}]})))})}>+ {sh.name} 묶음 추가</button>}{groups.filter(g=>g.shopId===sh.id).map(g=>{
         const groupRooms=store.rooms.filter(r=>r.groupId===g.id)
         const used=new Set(g.layout.filter((id):id is string=>id!==null))
         const positions=[...g.layout.filter(id=>id===null||groupRooms.some(r=>roomKey(r)===id)),...groupRooms.map(r=>roomKey(r)).filter(id=>!used.has(id))]
@@ -968,7 +1047,7 @@ export default function App() {
               onContextMenu={e=>{e.preventDefault();if(!editing&&!chosen.length&&!r.cleaning){held.current=true;setAdjust(roomKey(r))}}}>
               <div className="room-head"><strong>{r.id}</strong><div className="room-head-controls"><button type="button" className="room-headcount" aria-label={r.id+' 인원수 선택'} aria-expanded={headcountMenu?.id===roomKey(r)} disabled={!canOperate||editing||r.cleaning} onPointerDown={e=>e.stopPropagation()} onPointerUp={e=>e.stopPropagation()} onClick={e=>openHeadcountMenu(e,roomKey(r))}>{r.headcount?r.headcount+'명':'인원'} <span aria-hidden="true">⌄</span></button><span>{roomVisualState==='cleaning'?'청소대기중':roomVisualState==='choice'?'초이스 대기 중':roomVisualState==='critical'?(expired?'시간 종료':'종료 직전'):roomVisualState==='warning'?'종료 임박':roomVisualState==='active'?'진행 중':'대기'}</span></div></div>
               {r.cleaning&&<div className="room-cleaning-message">청소대기중 · 터치하면 빈방</div>}{r.started!==null&&<div className="room-entry-time">{new Date(r.started).toLocaleTimeString('ko-KR',{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit',timeZone:'Asia/Seoul'})}</div>}
-              <div className="time">{r.cleaning?'청소대기중':r.ends?format(r.ends-now):'--:--:--'}</div>
+              <div className="time">{r.cleaning?'청소대기중':<Countdown ends={r.ends}/>}</div>
               {r.memo?.trim()&&!r.cleaning&&<div className="room-tile-memo" title={r.memo}>📝 {r.memo}</div>}<div className="tags room-inline-staff">{expired&&!r.cleaning&&canOperate&&<div className="expired-room-actions"><button type="button" className="expired-extend" onClick={e=>{e.stopPropagation();extendExpiredRoom(roomKey(r))}}>연장</button><button type="button" className="expired-finish" onClick={e=>{e.stopPropagation();finishRoom(roomKey(r))}}>마무리</button></div>}{!r.cleaning&&<div className="room-staff-after-actions">{(()=>{const wing=r.wingPair?.length===2&&r.wingPair.every(id=>r.tags.includes(id))?r.wingPair:null;const button=(tag:string)=><button type="button" key={tag} className={'room-staff-choice '+(chosen.includes(tag)?'selected':'')} aria-pressed={chosen.includes(tag)} disabled={!canOperate} onClick={e=>{e.stopPropagation();if(!canOperate)return;setChosen(prev=>prev.includes(tag)?prev.filter(x=>x!==tag):[...prev,tag])}}>{helperName(tag)}</button>;return <>{wing&&<span className="wing-pair-inline" key={wing.join(':')}>{button(wing[0])}<span className="wing-bridge-compact" aria-label="날개 연결"><small>날개</small><span aria-hidden="true">━●━</span></span>{button(wing[1])}</span>}{r.tags.filter(id=>!wing?.includes(id)).map(button)}</>})()}{canOperate&&r.tags.length>=2&&chosen.filter(id=>r.tags.includes(id)).length===2&&<button type="button" className="wing-action" onClick={e=>{e.stopPropagation();setWingPair(roomKey(r))}}>날개 연결</button>}{canOperate&&r.wingPair&&<button type="button" className="wing-clear" onClick={e=>{e.stopPropagation();clearWingPair(roomKey(r))}}>날개 해제</button>}{Array.from({length:Math.max(0,(r.headcount??0)-r.tags.length)},(_,i)=><span key={'vacancy-'+i} className="room-staff-choice room-staff-vacancy" aria-label="부족 인원 1명">빵꾸</span>)}{!r.tags.length&&!(r.headcount??0)&&<span className="room-no-staff">배치 인원 없음</span>}</div>}</div>
               {editing&&<div className="room-tools"><button onClick={e=>{e.stopPropagation();askInput('방 이름 변경',r.id,value=>{const name=value.trim().toUpperCase();if(!name||name===r.id)return;if(duplicated(name,g.shopId,roomKey(r))){setRemoteError('같은 가게에 이미 등록된 방 이름입니다.');return}setStore(v=>({...v,rooms:v.rooms.map(x=>roomKey(x)===roomKey(r)?{...x,id:name}:x),logs:v.logs.map(x=>sameRoom(x,roomKey(r))?{...x,room:name}:x),visits:v.visits.map(x=>sameRoom(x,roomKey(r))?{...x,room:name}:x),sessions:v.sessions.map(x=>sameRoom(x,roomKey(r))?{...x,room:name}:x),payments:v.payments.map(x=>sameRoom(x,roomKey(r))?{...x,room:name}:x)}))})}}>이름</button><button onClick={e=>{e.stopPropagation();if(r.started||r.tags.length){setRemoteError('진행 중인 방은 이동할 수 없습니다.');return}askInput('이동할 묶음 이름',g.name,value=>{const dest=value.trim();const target=groups.find(x=>x.name===dest&&x.id!==g.id);if(!target){setRemoteError('이동할 묶음을 찾을 수 없습니다.');return}if(duplicated(r.id,target.shopId)){setRemoteError('이동할 가게에 같은 이름의 방이 있습니다.');return}setStore(v=>({...v,rooms:v.rooms.map(x=>roomKey(x)===roomKey(r)?{...x,groupId:target.id}:x),groups:(v.groups??[]).map(x=>x.id===g.id?{...x,layout:x.layout.map(y=>y===roomKey(r)?null:y)}:x)}))})}}>이동</button><button onClick={e=>{e.stopPropagation();if(r.started||r.tags.length){setRemoteError('이용 중인 방은 삭제할 수 없습니다.');return}askConfirm('방 삭제',r.id+' 방을 삭제할까요?',()=>setStore(v=>({...v,rooms:v.rooms.filter(x=>roomKey(x)!==roomKey(r)),groups:(v.groups??[]).map(x=>({...x,layout:x.layout.map(y=>y===roomKey(r)?null:y)}))})))}}>삭제</button></div>}
               
@@ -984,28 +1063,28 @@ export default function App() {
     {arrivalPicker&&<div className="overlay" onClick={()=>setArrivalPicker(null)}><section className="modal arrival-modal" onClick={e=>e.stopPropagation()}><div className="section"><h2>도착 예정 시간 선택</h2><button type="button" onClick={()=>setArrivalPicker(null)}>닫기</button></div><p className="hint">예정 시간은 참고용입니다. 실제 도착 후 이름을 다시 눌러 대기로 전환하세요.</p><select aria-label="도착 예정 시간" value={arrivalChoice} onChange={e=>setArrivalChoice(e.target.value)}>{arrivalOptions.map(time=><option key={time} value={time}>{time}</option>)}</select><button className="pay-submit" type="button" onClick={saveArrival}>출근 중으로 등록</button></section></div>}
     {attendanceDeleteId&&(()=>{const person=attendance.find(h=>h.id===attendanceDeleteId);return person?<div className="overlay" onClick={()=>!attendanceDeleting&&(setAttendanceDeleteError(''),setAttendanceDeleteId(null))}><section className="modal attendance-delete-modal" role="alertdialog" aria-modal="true" aria-labelledby="attendance-delete-title" onClick={e=>e.stopPropagation()}><div className="attendance-delete-symbol">!</div><h2 id="attendance-delete-title">출근자 삭제</h2><p>정말 <strong>'{person.name}'</strong>을(를) 삭제하시겠습니까?</p><p className="hint">출근부 목록에서 제외됩니다. 기존 T/C 및 방 기록은 보존됩니다.</p>{attendanceDeleteError&&<p role="alert" style={{color:"#ff8794"}}>{attendanceDeleteError}</p>}<div className="attendance-delete-actions"><button type="button" disabled={attendanceDeleting} onClick={()=>(setAttendanceDeleteError(''),setAttendanceDeleteId(null))}>취소</button><button type="button" className="attendance-confirm-delete" disabled={attendanceDeleting} onClick={()=>void deleteAttendance(person.id)}>{attendanceDeleting?'삭제 중…':'삭제 확인'}</button></div></section></div>:null})()}
     {attendanceTc&&(()=>{const person=attendance.find(h=>h.id===attendanceTc);const all=(store.attendanceShifts??[]).filter(x=>x.tag===attendanceTc).sort((a,b)=>b.clockIn-a.clockIn);const days=[...new Set(all.flatMap(x=>shiftDays(x,now)))];const dayShifts=all.filter(x=>shiftDays(x,now).includes(attendanceTcDate));const summaries=dayShifts.map(x=>({shift:x,...dailyShiftSummary(x,store.visits,now,attendanceTcDate)}));const sum=(key:'total'|'room'|'waiting')=>summaries.reduce((v,x)=>v+x[key],0);return <div className="overlay" onClick={()=>setAttendanceTc(null)}><section className="modal tc-modal" onClick={e=>e.stopPropagation()}><div className="section"><h2>{person?.name??'출근자'} · T/C 조회</h2><button onClick={()=>setAttendanceTc(null)}>닫기</button></div><p className="hint">출근/퇴근 및 방 입실 기록 기준 · 한국시간</p><label className="tc-date-label">조회 날짜<input type="date" value={attendanceTcDate} onChange={e=>setAttendanceTcDate(e.target.value)}/></label><div className="tc-summary"><div><small>총 근무</small><strong>{timeLength(sum('total'))}</strong></div><div><small>방 근무</small><strong>{timeLength(sum('room'))}</strong></div><div><small>대기 시간</small><strong>{timeLength(sum('waiting'))}</strong></div></div><h3>출퇴근 내역</h3>{summaries.length? summaries.map(({shift})=><div className="tc-shift" key={shift.id}><span>출근 {new Date(shift.clockIn).toLocaleString('ko-KR')}</span><span>퇴근 {shift.clockOut?new Date(shift.clockOut).toLocaleString('ko-KR'):'근무 중'}</span></div>):<p className="hint">해당 날짜의 출퇴근 기록이 없습니다.</p>}<h3>근무 날짜</h3>{days.length?<div className="tc-days">{days.map(d=><button key={d} className={d===attendanceTcDate?'active':''} onClick={()=>setAttendanceTcDate(d)}>{d}</button>)}</div>:<p className="hint">기록 기능 도입 이전 출퇴근 시각은 확인할 수 없습니다. 이후 출퇴근부터 자동 기록됩니다.</p>}<p className="hint">대기 시간 = 총 근무 시간 - 방 근무 시간. 방 근무 시간은 실제 입실/퇴실 기록을 합산하며 겹친 시간은 중복 계산하지 않습니다.</p></section></div>})()}
-    {bulkOpen&&<div className="overlay"><section className="modal" style={{maxHeight:'85vh',overflowY:'auto'}}><h2>출근 예정 일괄 등록</h2><label>영업일 <input type="date" value={bulkDay} disabled={bulkBusy} onChange={e=>setBulkDay(e.target.value)}/></label><textarea rows={6} style={{width:'100%'}} value={bulkRaw} disabled={bulkBusy} placeholder="출근 명단 붙여넣기" onChange={e=>{setBulkRaw(e.target.value);setBulkRows([])}}/><button disabled={bulkBusy} onClick={()=>{setBulkRows(parseAttendance(bulkRaw));setBulkError('');const m=bulkRaw.match(/(\d{1,2})월\s*(\d{1,2})일/);if(m)setBulkDay(bulkDay.slice(0,4)+'-'+m[1].padStart(2,'0')+'-'+m[2].padStart(2,'0'))}}>자동 분석</button>{bulkRows.map((r,i)=><div key={i} style={{display:'flex',gap:4,alignItems:'center',flexWrap:'wrap'}}><input style={{width:'35%'}} disabled={bulkBusy} value={r.name} onChange={e=>setBulkRows(v=>v.map((x,j)=>i===j?{...x,name:e.target.value,error:undefined}:x))}/><input style={{width:'30%'}} type="time" step={1800} disabled={bulkBusy} value={r.time} onChange={e=>setBulkRows(v=>v.map((x,j)=>i===j?{...x,time:e.target.value,error:undefined}:x))}/><small>{r.error??(attendance.filter(h=>h.name.trim()===r.name.trim()).length!==1?'이름 확인':attendance.some(h=>h.name.trim()===r.name.trim()&&h.working)?'출근 유지':r.time?'예정':'시간 미정')}</small><button disabled={bulkBusy} onClick={()=>setBulkRows(v=>v.filter((_,j)=>i!==j))}>×</button></div>)}{bulkError&&<p role="alert">{bulkError}</p>}<div className="room-modal-actions"><button disabled={bulkBusy} onClick={()=>setBulkOpen(false)}>취소</button><button disabled={bulkBusy||!bulkRows.length||!bulkDay} onClick={()=>void saveBulk()}>{bulkBusy?'등록 중…':'일괄 등록 확정'}</button></div></section></div>}
-    {attendanceAddOpen&&<div className="overlay" onClick={()=>setAttendanceAddOpen(false)}><section className="modal attendance-add-modal" onClick={e=>e.stopPropagation()}><div className="section"><h2>출근자 추가</h2><button onClick={()=>setAttendanceAddOpen(false)}>닫기</button></div><form onSubmit={e=>{e.preventDefault();const name=attendanceNewName.trim();if(!name||name.length>40){setAttendanceAddError('이름은 1~40자로 입력해 주세요.');return}if(attendance.some(h=>h.name.toLocaleLowerCase()===name.toLocaleLowerCase())){setAttendanceAddError('이미 등록된 이름입니다.');return}const teamId=attendanceTeams.some(t=>t.id===attendanceNewTeam)?attendanceNewTeam:'';setStore(v=>({...v,attendance:[...(v.attendance??[]),{id:crypto.randomUUID(),name,working:false,teamId}]}));setAttendanceAddOpen(false)}}><label>이름<input autoFocus maxLength={40} required value={attendanceNewName} onChange={e=>{setAttendanceNewName(e.target.value);setAttendanceAddError('')}} placeholder="이름 입력"/></label><label>소속<select value={attendanceNewTeam} onChange={e=>setAttendanceNewTeam(e.target.value)}><option value="">미분류</option>{attendanceTeams.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>{attendanceAddError&&<p className="form-error" role="alert">{attendanceAddError}</p>}<button className="pay-submit" type="submit">출근자 등록</button></form></section></div>}
+    {bulkOpen&&<div className="overlay"><section className="modal" style={{maxHeight:'85vh',overflowY:'auto'}}><h2>출근 예정 일괄 등록</h2><label>영업일 <input type="date" value={bulkDay} disabled={bulkBusy} onChange={e=>setBulkDay(e.target.value)}/></label><textarea rows={6} style={{width:'100%'}} value={bulkRaw} disabled={bulkBusy} placeholder="출근 명단 붙여넣기" onChange={e=>{setBulkRaw(e.target.value);setBulkRows([])}}/><button disabled={bulkBusy} onClick={()=>{bulkBaseline.current=new Map(attendance.map(h=>[h.id,JSON.stringify([h.arrivalAt??null,h.arrivalPlanned??false,h.arrivalDate??null])]));setBulkRows(parseAttendance(bulkRaw));setBulkError('');const m=bulkRaw.match(/(\d{1,2})월\s*(\d{1,2})일/);if(m)setBulkDay(bulkDay.slice(0,4)+'-'+m[1].padStart(2,'0')+'-'+m[2].padStart(2,'0'))}}>자동 분석</button>{bulkRows.map((r,i)=><div key={i} style={{display:'flex',gap:4,alignItems:'center',flexWrap:'wrap'}}><input style={{width:'35%'}} disabled={bulkBusy} value={r.name} onChange={e=>setBulkRows(v=>v.map((x,j)=>i===j?{...x,name:e.target.value,error:undefined}:x))}/><input style={{width:'30%'}} type="time" step={1800} disabled={bulkBusy} value={r.time} onChange={e=>setBulkRows(v=>v.map((x,j)=>i===j?{...x,time:e.target.value,error:undefined}:x))}/><small>{r.error??(attendance.filter(h=>h.name.trim()===r.name.trim()).length!==1?'이름 확인':attendance.some(h=>h.name.trim()===r.name.trim()&&h.working)?'출근 유지':r.time?'예정':'시간 미정')}</small><button disabled={bulkBusy} onClick={()=>setBulkRows(v=>v.filter((_,j)=>i!==j))}>×</button></div>)}{bulkError&&<p role="alert">{bulkError}</p>}<div className="room-modal-actions"><button disabled={bulkBusy} onClick={()=>setBulkOpen(false)}>취소</button><button disabled={bulkBusy||!bulkRows.length||!bulkDay} onClick={()=>void saveBulk()}>{bulkBusy?'등록 중…':'일괄 등록 확정'}</button></div></section></div>}
+    {attendanceAddOpen&&<div className="overlay" onClick={()=>setAttendanceAddOpen(false)}><section className="modal attendance-add-modal" onClick={e=>e.stopPropagation()}><div className="section"><h2>출근자 추가</h2><button onClick={()=>setAttendanceAddOpen(false)}>닫기</button></div><form onSubmit={e=>{e.preventDefault();const name=attendanceNewName.trim();if(!name||name.length>40){setAttendanceAddError('이름은 1~40자로 입력해 주세요.');return}if(attendance.some(h=>h.name.toLocaleLowerCase()===name.toLocaleLowerCase())){setAttendanceAddError('이미 등록된 이름입니다.');return}const teamId=attendanceTeams.some(t=>t.id===attendanceNewTeam)?attendanceNewTeam:'';setStore(retrySafe((v,retry)=>({...v,attendance:[...(v.attendance??[]),{id:retry.uuid(),name,working:false,teamId}]})));setAttendanceAddOpen(false)}}><label>이름<input autoFocus maxLength={40} required value={attendanceNewName} onChange={e=>{setAttendanceNewName(e.target.value);setAttendanceAddError('')}} placeholder="이름 입력"/></label><label>소속<select value={attendanceNewTeam} onChange={e=>setAttendanceNewTeam(e.target.value)}><option value="">미분류</option>{attendanceTeams.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>{attendanceAddError&&<p className="form-error" role="alert">{attendanceAddError}</p>}<button className="pay-submit" type="submit">출근자 등록</button></form></section></div>}
     {false&&page==='payments'&&isAdmin&&<main><h2>장부</h2><p className="hint">방 이용 시작 시각 기준 · 한국시간 17:00 ~ 다음 날 13:00 · 13:00~17:00 시작 건은 미분류</p><div className="filters"><button className={ledgerPeriod==='day'?'active':''} onClick={()=>{setLedgerPeriod('day');setPayDay('')}}>일매출</button><button className={ledgerPeriod==='month'?'active':''} onClick={()=>{setLedgerPeriod('month');setPayDay('')}}>월매출</button><input type={ledgerPeriod==='day'?'date':'month'} value={payDay?ledgerPeriod==='month'?payDay.slice(0,7):payDay:ledgerPeriod==='month'?kstDate(Date.now()).slice(0,7):operatingDay(Date.now())??kstDate(Date.now())} onChange={e=>setPayDay(e.target.value)}/></div><div className="shop-tabs"><button className={payShopTab==='all'?'active':''} onClick={()=>{setPayShopTab('all');setPayGroup('all')}}>전체 가게</button>{shops.map(sh=><button key={sh.id} className={payShopTab===sh.id?'active':''} onClick={()=>{setPayShopTab(sh.id);setPayGroup('all')}}>{sh.name}</button>)}</div><div className="filters"><select value={payGroup} onChange={e=>setPayGroup(e.target.value)}><option value="all">전체 묶음</option>{groups.filter(g=>payShopTab==='all'||g.shopId===payShopTab).map(g=><option key={g.id} value={g.id}>{g.name}</option>)}</select><select value={ledgerMethod} onChange={e=>setLedgerMethod(e.target.value as typeof ledgerMethod)}>{(['전체','현금','카드','이체','미수'] as const).map(m=><option key={m} value={m}>{m}</option>)}</select></div>
       {(()=>{const selected=payDay?ledgerPeriod==='month'?payDay.slice(0,7):payDay:ledgerPeriod==='month'?kstDate(Date.now()).slice(0,7):operatingDay(Date.now())??kstDate(Date.now());const all=(store.payments??[]).filter(p=>{const day=ledgerDay(p,store.sessions);return day!==null&&(ledgerPeriod==='day'?day===selected:day.slice(0,7)===selected)&&(payShopTab==='all'||p.shopId===payShopTab)&&(payGroup==='all'||p.groupId===payGroup)});const total=(method:Payment['method'])=>all.filter(p=>p.method===method).reduce((n,p)=>n+p.amount,0);const cash=total('현금'),card=total('카드'),transfer=total('이체'),due=total('미수');const items=all.filter(p=>ledgerMethod==='전체'||p.method===ledgerMethod);const unclassified=(store.payments??[]).filter(p=>ledgerDay(p,store.sessions)===null);return <><div className="payment-summary"><div><small>수금 합계</small><strong>{(cash+card+transfer).toLocaleString('ko-KR')}원</strong></div><div><small>미수 합계</small><strong>{due.toLocaleString('ko-KR')}원</strong></div></div><h3>결제수단별 집계</h3><div className="ledger-breakdown">{([['현금',cash],['카드',card],['이체',transfer],['미수',due]] as const).map(([name,value])=><div className="manage-row" key={name}><b>{name}</b><strong>{value.toLocaleString('ko-KR')}원</strong><small>{all.filter(p=>p.method===name).length}건</small></div>)}</div><h3>결제 내역 · {items.length}건</h3><label className="memo-filter"><input type="checkbox" checked={memoOnly} onChange={e=>setMemoOnly(e.target.checked)}/> 비고만</label>{items.filter(p=>!memoOnly||Boolean(p.memo?.trim())).map(p=><div className="payment-entry" key={p.id}><strong>{p.room} · {p.method} · {p.amount.toLocaleString('ko-KR')}원</strong><small>{shops.find(x=>x.id===p.shopId)?.name} / {groups.find(g=>g.id===p.groupId)?.name} · 결제 {date(p.at)}</small><small>귀속 영업일 {ledgerDay(p,store.sessions)}</small>{p.manager&&<small>담당: {p.manager}</small>}{p.memo&&<p>비고: {p.memo}</p>}{p.correctionNote&&<small>정정 기록: {p.correctionNote} · {p.correctedAt?date(p.correctedAt):''}</small>}<div className="buttons"><button onClick={()=>correctLedgerPayment(p.id)}>정정</button>{p.method==='미수'&&<button onClick={()=>openCollect(p.id)}>미수 전액 회수</button>}</div></div>)}{items.length===0&&<p className="hint">선택한 기간의 결제 기록이 없습니다.</p>}{unclassified.length>0&&<p className="hint">마감 후 미분류 거래 {unclassified.length}건이 있습니다. 영업일 자동 귀속에서 제외되며 추후 정정 기능이 필요합니다.</p>}</>})()}</main>}
-    {page==='settings'&&isAdmin&&<main><h2>설정</h2><div className="section"><span>연결 상태: {remoteState==='ready'?'정상':'확인 필요'}</span><button onClick={()=>signOut(auth)}>로그아웃</button></div><section className="system-status-section"><button type="button" className="system-status-toggle" onClick={()=>setShowSystemDetails(v=>!v)} aria-expanded={showSystemDetails}>시스템 점검 {systemWarning?'· 확인 필요':'· 정상'} {showSystemDetails?'접기':'보기'}</button>{showSystemDetails&&<div className="system-status-detail"><p>서버 연결: {remoteState==='ready'?'정상':'확인 필요'}</p>{systemWarning?<p role="alert">{systemWarning}</p>:<p>확인된 장부 동기화 경고가 없습니다.</p>}<p className="hint">장부 기록은 자동으로 삭제하거나 덮어쓰지 않습니다.</p></div>}</section><h3>직원 승인 및 역할 관리</h3><p className="hint">직원은 로그인 화면에서 직접 가입합니다. 관리자 계정은 하나만 유지됩니다.</p>{Object.entries(staffProfiles).filter(([uid])=>uid!==ADMIN_UID).map(([uid,profile])=><div className="manage-row" key={uid}><small>{profile.name} · {profile.loginId} · {approvedStaff[uid]==='worker'||approvedStaff[uid]==='staff'?'직원':approvedStaff[uid]==='observer'?'조회 전용':'승인 대기'}</small>{!approvedStaff[uid]?<><button onClick={()=>approveStaff(uid,'worker')}>직원 승인</button><button onClick={()=>approveStaff(uid,'observer')}>조회 승인</button></>:<><label className="staff-role-select"><span className="sr-only">직원 역할</span><select aria-label="직원 역할 변경" value={approvedStaff[uid]==='observer'?'observer':'worker'} onChange={e=>changeStaffRole(uid,e.target.value as 'worker'|'observer')}><option value="worker">직원</option><option value="observer">조회 전용</option></select></label><button onClick={()=>revokeStaff(uid)}>승인 취소</button></>}</div>)}{Object.entries(approvedStaff).filter(([uid])=>uid!==ADMIN_UID&&!staffProfiles[uid]).map(([uid,v])=><div className="manage-row" key={uid}><small>기존 직원 · {uid} · {v}</small><label className="staff-role-select"><span className="sr-only">직원 역할</span><select aria-label="직원 역할 변경" value={approvedStaff[uid]==='observer'?'observer':'worker'} onChange={e=>changeStaffRole(uid,e.target.value as 'worker'|'observer')}><option value="worker">직원</option><option value="observer">조회 전용</option></select></label><button onClick={()=>revokeStaff(uid)}>승인 취소</button></div>)}<h3>결제 입력 항목</h3><label className="setting-row"><span>와리 표시</span><input type="checkbox" checked={store.showWari!==false} onChange={e=>setStore(v=>({...v,showWari:e.target.checked}))}/></label><label className="setting-row"><span>WT 표시</span><input type="checkbox" checked={store.showWt!==false} onChange={e=>setStore(v=>({...v,showWt:e.target.checked}))}/></label><h3>가게 관리</h3>{shops.map(sh=><div className="manage-row" key={sh.id}><b>{sh.name}</b><button onClick={()=>renameShop(sh.id)}>이름 변경</button></div>)}<button className="manage-add" onClick={()=>askInput('가게 추가','',value=>{const name=value.trim();if(!name)return;if(shops.some(x=>x.name.toLocaleLowerCase()===name.toLocaleLowerCase())){setRemoteError('이미 등록된 가게 이름입니다.');return}setStore(v=>({...v,shops:[...(v.shops??[]),{id:crypto.randomUUID(),name}]}))})}>+ 가게 추가</button><h3>방 묶음 관리</h3>{groups.map(g=><div className="manage-row" key={g.id}><div><b>{g.name}</b><small>{shops.find(sh=>sh.id===g.shopId)?.name}</small></div><button onClick={()=>askInput('묶음 이름 변경',g.name,value=>{const name=value.trim();if(!name)return;if(groups.some(x=>x.id!==g.id&&x.shopId===g.shopId&&x.name.toLocaleLowerCase()===name.toLocaleLowerCase())){setRemoteError('같은 가게에 이미 등록된 묶음 이름입니다.');return}setStore(v=>({...v,groups:(v.groups??[]).map(x=>x.id===g.id?{...x,name}:x)}))})}>이름</button><button onClick={()=>{if(store.rooms.some(r=>r.groupId===g.id)){setRemoteError('방이 있는 묶음은 삭제할 수 없습니다.');return}askConfirm('묶음 삭제',g.name+' 묶음을 삭제할까요?',()=>setStore(v=>({...v,groups:(v.groups??[]).filter(x=>x.id!==g.id)})))}}>삭제</button></div>)}<button className="manage-add" onClick={()=>setGroupDraft({name:'',shopId:shops[0]?.id??''})}>+ 묶음 추가</button></main>}
+    {page==='settings'&&isAdmin&&<main><h2>설정</h2><div className="section"><span>연결 상태: {remoteState==='ready'?'정상':'확인 필요'}</span><button onClick={()=>signOut(auth)}>로그아웃</button></div><section className="system-status-section"><button type="button" className="system-status-toggle" onClick={()=>setShowSystemDetails(v=>!v)} aria-expanded={showSystemDetails}>시스템 점검 {systemWarning?'· 확인 필요':'· 정상'} {showSystemDetails?'접기':'보기'}</button>{showSystemDetails&&<div className="system-status-detail"><p>서버 연결: {remoteState==='ready'?'정상':'확인 필요'}</p>{systemWarning?<p role="alert">{systemWarning}</p>:<p>확인된 장부 동기화 경고가 없습니다.</p>}<p className="hint">장부 기록은 자동으로 삭제하거나 덮어쓰지 않습니다.</p></div>}</section><h3>직원 승인 및 역할 관리</h3><p className="hint">직원은 로그인 화면에서 직접 가입합니다. 관리자 계정은 하나만 유지됩니다.</p>{Object.entries(staffProfiles).filter(([uid])=>uid!==ADMIN_UID).map(([uid,profile])=><div className="manage-row" key={uid}><small>{profile.name} · {profile.loginId} · {approvedStaff[uid]==='worker'||approvedStaff[uid]==='staff'?'직원':approvedStaff[uid]==='observer'?'조회 전용':'승인 대기'}</small>{!approvedStaff[uid]?<><button onClick={()=>approveStaff(uid,'worker')}>직원 승인</button><button onClick={()=>approveStaff(uid,'observer')}>조회 승인</button></>:<><label className="staff-role-select"><span className="sr-only">직원 역할</span><select aria-label="직원 역할 변경" value={approvedStaff[uid]==='observer'?'observer':'worker'} onChange={e=>changeStaffRole(uid,e.target.value as 'worker'|'observer')}><option value="worker">직원</option><option value="observer">조회 전용</option></select></label><button onClick={()=>revokeStaff(uid)}>승인 취소</button></>}</div>)}{Object.entries(approvedStaff).filter(([uid])=>uid!==ADMIN_UID&&!staffProfiles[uid]).map(([uid,v])=><div className="manage-row" key={uid}><small>기존 직원 · {uid} · {v}</small><label className="staff-role-select"><span className="sr-only">직원 역할</span><select aria-label="직원 역할 변경" value={approvedStaff[uid]==='observer'?'observer':'worker'} onChange={e=>changeStaffRole(uid,e.target.value as 'worker'|'observer')}><option value="worker">직원</option><option value="observer">조회 전용</option></select></label><button onClick={()=>revokeStaff(uid)}>승인 취소</button></div>)}<h3>결제 입력 항목</h3><label className="setting-row"><span>와리 표시</span><input type="checkbox" checked={store.showWari!==false} onChange={e=>setStore(v=>({...v,showWari:e.target.checked}))}/></label><label className="setting-row"><span>WT 표시</span><input type="checkbox" checked={store.showWt!==false} onChange={e=>setStore(v=>({...v,showWt:e.target.checked}))}/></label><h3>가게 관리</h3>{shops.map(sh=><div className="manage-row" key={sh.id}><b>{sh.name}</b><button onClick={()=>renameShop(sh.id)}>이름 변경</button></div>)}<button className="manage-add" onClick={()=>askInput('가게 추가','',value=>{const name=value.trim();if(!name)return;if(shops.some(x=>x.name.toLocaleLowerCase()===name.toLocaleLowerCase())){setRemoteError('이미 등록된 가게 이름입니다.');return}setStore(retrySafe((v,retry)=>({...v,shops:[...(v.shops??[]),{id:retry.uuid(),name}]})))})}>+ 가게 추가</button><h3>방 묶음 관리</h3>{groups.map(g=><div className="manage-row" key={g.id}><div><b>{g.name}</b><small>{shops.find(sh=>sh.id===g.shopId)?.name}</small></div><button onClick={()=>askInput('묶음 이름 변경',g.name,value=>{const name=value.trim();if(!name)return;if(groups.some(x=>x.id!==g.id&&x.shopId===g.shopId&&x.name.toLocaleLowerCase()===name.toLocaleLowerCase())){setRemoteError('같은 가게에 이미 등록된 묶음 이름입니다.');return}setStore(v=>({...v,groups:(v.groups??[]).map(x=>x.id===g.id?{...x,name}:x)}))})}>이름</button><button onClick={()=>{if(store.rooms.some(r=>r.groupId===g.id)){setRemoteError('방이 있는 묶음은 삭제할 수 없습니다.');return}askConfirm('묶음 삭제',g.name+' 묶음을 삭제할까요?',()=>setStore(v=>({...v,groups:(v.groups??[]).filter(x=>x.id!==g.id)})))}}>삭제</button></div>)}<button className="manage-add" onClick={()=>setGroupDraft({name:'',shopId:shops[0]?.id??''})}>+ 묶음 추가</button></main>}
     {remoteError&&<div className="cloud-error" role="alert"><span>{remoteError}</span><button type="button" onClick={()=>setRemoteError('')} aria-label="알림 닫기">닫기</button></div>}
     <nav className="nav-four"><button className={page === 'rooms' ? 'on' : ''} onClick={() => setPage('rooms')}>▦<span>방 현황</span></button><button className={page === 'attendance' ? 'on' : ''} onClick={() => setPage('attendance')}>♙<span>출근부</span></button><button className={page === 'logs' ? 'on' : ''} onClick={() => setPage('logs')}>◷<span>진행 기록</span></button>{isAdmin&&<button className={page === 'settings' ? 'on' : ''} onClick={() => setPage('settings')}>⚙<span>설정</span></button>}{!isAdmin&&<button onClick={()=>signOut(auth)}>⇥<span>로그아웃</span></button>}</nav>
-    <RoomAlerts uid={account.uid} shops={shops} groups={groups} rooms={store.rooms} now={now} show={alertSettingsOpen} onClose={()=>setAlertSettingsOpen(false)}/>
-    {newRoomGroup&&<div className="overlay" onClick={()=>setNewRoomGroup(null)}><section className="modal" onClick={e=>e.stopPropagation()}><h2>방 추가</h2><p className="hint">{shops.find(sh=>sh.id===groups.find(g=>g.id===newRoomGroup)?.shopId)?.name} · {groups.find(g=>g.id===newRoomGroup)?.name}</p><label className="amount-label">방 이름<input autoFocus value={newRoomName} onChange={e=>{setNewRoomName(e.target.value.toUpperCase());setRoomError('')}} placeholder="예: 1T" maxLength={40}/></label>{roomError&&<p className="form-error">{roomError}</p>}<div className="buttons"><button onClick={()=>setNewRoomGroup(null)}>취소</button><button onClick={()=>{const name=newRoomName.trim().toUpperCase();const g=groups.find(x=>x.id===newRoomGroup);if(!name||!g){setRoomError('방 이름을 입력해 주세요.');return}if(duplicated(name,g.shopId)){setRoomError('같은 가게에 이미 등록된 방 이름입니다. 다른 이름을 입력해 주세요.');return}setStore(v=>({...v,rooms:[...v.rooms,{uid:crypto.randomUUID(),id:name,groupId:g.id,started:null,ends:null,tags:[]}]}));setNewRoomGroup(null);setNewRoomName('');setRoomError('')}}>방 추가 완료</button></div></section></div>}
+    <RoomAlerts uid={account.uid} shops={shops} groups={groups} rooms={store.rooms} show={alertSettingsOpen} onClose={()=>setAlertSettingsOpen(false)}/>
+    {newRoomGroup&&<div className="overlay" onClick={()=>setNewRoomGroup(null)}><section className="modal" onClick={e=>e.stopPropagation()}><h2>방 추가</h2><p className="hint">{shops.find(sh=>sh.id===groups.find(g=>g.id===newRoomGroup)?.shopId)?.name} · {groups.find(g=>g.id===newRoomGroup)?.name}</p><label className="amount-label">방 이름<input autoFocus value={newRoomName} onChange={e=>{setNewRoomName(e.target.value.toUpperCase());setRoomError('')}} placeholder="예: 1T" maxLength={40}/></label>{roomError&&<p className="form-error">{roomError}</p>}<div className="buttons"><button onClick={()=>setNewRoomGroup(null)}>취소</button><button onClick={()=>{const name=newRoomName.trim().toUpperCase();const g=groups.find(x=>x.id===newRoomGroup);if(!name||!g){setRoomError('방 이름을 입력해 주세요.');return}if(duplicated(name,g.shopId)){setRoomError('같은 가게에 이미 등록된 방 이름입니다. 다른 이름을 입력해 주세요.');return}setStore(retrySafe((v,retry)=>({...v,rooms:[...v.rooms,{uid:retry.uuid(),id:name,groupId:g.id,started:null,ends:null,tags:[]}]})));setNewRoomGroup(null);setNewRoomName('');setRoomError('')}}>방 추가 완료</button></div></section></div>}
     {page==='rooms'&&chosen.length>0&&!detail&&<div className="room-floating-selection" aria-label={chosen.length+'명 선택됨'}><button type="button" className="room-selection-clear" onClick={()=>setChosen([])}>선택 취소</button><button type="button" className="room-out-button" disabled={outBusy||!chosen.some(tag=>store.rooms.some(r=>r.tags.includes(tag)))} onClick={()=>outSelectedFromRoom(chosen)}>OUT</button></div>}
     {headcountMenu&&<div className="headcount-menu-shield" onClick={()=>setHeadcountMenu(null)}><div className="headcount-menu" role="listbox" aria-label="객수 선택" style={{position:'fixed',top:headcountMenu.top,left:headcountMenu.left,width:headcountMenu.width}} onClick={e=>e.stopPropagation()}>{Array.from({length:16},(_,i)=>i+1).map(n=><button type="button" role="option" aria-selected={store.rooms.find(r=>roomKey(r)===headcountMenu.id)?.headcount===n} key={n} className={store.rooms.find(r=>roomKey(r)===headcountMenu.id)?.headcount===n?'active':''} onClick={()=>{changeRoomHeadcount(headcountMenu.id,n);setHeadcountMenu(null)}}>{n}명</button>)}</div></div>}
     {resetTimeRoom&&<div className="overlay room-reset-overlay" onClick={()=>setResetTimeRoom(null)}><section className="modal room-reset-confirm" role="dialog" aria-modal="true" aria-labelledby="reset-time-title" onClick={e=>e.stopPropagation()}><h2 id="reset-time-title">남은 시간 60분 리셋</h2><p>남은 시간을 현재부터 정확히 60분으로 재설정할까요?</p><p className="hint">직원 입실 시각과 근무 기록, 방 시작 시각은 그대로 유지됩니다.</p><div className="buttons"><button type="button" onClick={()=>setResetTimeRoom(null)}>취소</button><button type="button" onClick={()=>resetRoomToHour(resetTimeRoom)}>60분으로 설정</button></div></section></div>}
-    {selected && <div className="overlay" onClick={() => {setDetail(null);setChosen([])}}><section className="modal" onClick={e => e.stopPropagation()}><div className="section"><h2>{selected.id} 상세</h2><button onClick={() => {setDetail(null);setChosen([])}}>닫기</button></div><div className="room-time-row">{selected.started!==null&&selected.ends!==null&&!selected.cleaning&&canOperate&&<button type="button" className="room-hour-reset" disabled={remoteState!=='ready'} onClick={()=>setResetTimeRoom(roomKey(selected))}><span aria-hidden="true">↻</span><small>60분 리셋</small></button>}<div className="large-time">{selected.ends ? format(selected.ends - now) : '대기 중'}</div></div><div className="room-start-line"><span>{selected.started ? `시작: ${date(selected.started)}` : '시작 전'}</span>{selected.started!==null&&<button type="button" onClick={()=>{setStartTimeDraft(new Date(selected.started!+9*3600000).toISOString().slice(11,16));setStartTimeEdit(roomKey(selected))}}>시간 수정</button>}</div>{!selected.cleaning&&<div className="room-memo-editor"><label htmlFor="room-memo-input">방 메모</label><div className="room-memo-controls"><input id="room-memo-input" type="text" maxLength={100} placeholder="메모 입력 (최대 100자)" value={memoDraft} disabled={!canOperate} onChange={e=>setMemoDraft(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();saveRoomMemo(roomKey(selected))}}}/><button type="button" disabled={!canOperate||remoteState!=='ready'||memoDraft.trim()===(selected.memo??'')} onClick={()=>saveRoomMemo(roomKey(selected))}>저장</button></div></div>}<div className="buttons"><button onClick={() => selected.ends ? changeTime(roomKey(selected), 60) : start(roomKey(selected))}>{selected.ends ? '+1시간' : '60분 시작'}</button><button onClick={() => { setAdjust(roomKey(selected)); setDetail(null) }}>시간 조절</button>{selected.started!==null&&<button type="button" className="room-move-button" onClick={() => { setRoomMove(roomKey(selected)); setRoomMoveTarget(''); setDetail(null) }}>방 이동</button>}{selected.started && <><button className="checkout-open" onClick={() => { finishRoom(roomKey(selected)) }}>마무리</button></>}{(selected.started!==null||selected.headcount||selected.tags.length>0)&&<button className="danger" onClick={()=>cancelRoom(roomKey(selected))}>진행삭제</button>}</div><h3>배치된 인원</h3><div className="room-staff-choices">{selected.tags.map(tag=><button type="button" key={tag} className={'room-staff-choice '+(chosen.includes(tag)?'selected':'')} aria-pressed={chosen.includes(tag)} onClick={()=>setChosen(prev=>prev.includes(tag)?prev.filter(x=>x!==tag):[...prev,tag])}><span>{helperName(tag)}</span><small className="room-staff-minutes">{(()=>{const visit=store.visits.filter(v=>v.tag===tag&&v.exited===null&&sameRoom(v,roomKey(selected))).sort((a,b)=>b.entered-a.entered)[0];return visit?Math.max(0,Math.floor((now-visit.entered)/60000))+'분':'--분'})()}</small></button>)}</div>{!selected.tags.length&&<p className="hint">배치 인원 없음</p>}{chosen.length>0&&<div className="room-out-area"><div className="room-selection-actions"><button type="button" className="room-selection-clear" onClick={()=>setChosen([])}>선택 취소</button><button type="button" className="room-out-button" disabled={outBusy||!chosen.some(tag=>store.rooms.some(r=>r.tags.includes(tag)))} onClick={()=>outSelectedFromRoom(chosen)}>OUT</button></div><small>{chosen.length}명 선택 · 상세창을 닫고 이동할 방을 누르세요</small></div>}</section></div>}
+    {selected && <div className="overlay" onClick={() => {setDetail(null);setChosen([])}}><section className="modal" onClick={e => e.stopPropagation()}><div className="section"><h2>{selected.id} 상세</h2><button onClick={() => {setDetail(null);setChosen([])}}>닫기</button></div><div className="room-time-row">{selected.started!==null&&selected.ends!==null&&!selected.cleaning&&canOperate&&<button type="button" className="room-hour-reset" disabled={remoteState!=='ready'} onClick={()=>setResetTimeRoom(roomKey(selected))}><span aria-hidden="true">↻</span><small>60분 리셋</small></button>}<div className="large-time">{<Countdown ends={selected.ends} empty="대기 중"/>}</div></div><div className="room-start-line"><span>{selected.started ? `시작: ${date(selected.started)}` : '시작 전'}</span>{selected.started!==null&&<button type="button" onClick={()=>{setStartTimeDraft(new Date(selected.started!+9*3600000).toISOString().slice(11,16));setStartTimeEdit(roomKey(selected))}}>시간 수정</button>}</div>{!selected.cleaning&&<div className="room-memo-editor"><label htmlFor="room-memo-input">방 메모</label><div className="room-memo-controls"><input id="room-memo-input" type="text" maxLength={100} placeholder="메모 입력 (최대 100자)" value={memoDraft} disabled={!canOperate} onChange={e=>setMemoDraft(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();saveRoomMemo(roomKey(selected))}}}/><button type="button" disabled={!canOperate||remoteState!=='ready'||memoDraft.trim()===(selected.memo??'')} onClick={()=>saveRoomMemo(roomKey(selected))}>저장</button></div></div>}<div className="buttons"><button onClick={() => selected.ends ? changeTime(roomKey(selected), 60) : start(roomKey(selected))}>{selected.ends ? '+1시간' : '60분 시작'}</button><button onClick={() => { setAdjust(roomKey(selected)); setDetail(null) }}>시간 조절</button>{selected.started!==null&&<button type="button" className="room-move-button" onClick={() => { setRoomMove(roomKey(selected)); setRoomMoveTarget(''); setDetail(null) }}>방 이동</button>}{selected.started && <><button className="checkout-open" onClick={() => { finishRoom(roomKey(selected)) }}>마무리</button></>}{(selected.started!==null||selected.headcount||selected.tags.length>0)&&<button className="danger" onClick={()=>cancelRoom(roomKey(selected))}>진행삭제</button>}</div><h3>배치된 인원</h3><div className="room-staff-choices">{selected.tags.map(tag=><button type="button" key={tag} className={'room-staff-choice '+(chosen.includes(tag)?'selected':'')} aria-pressed={chosen.includes(tag)} onClick={()=>setChosen(prev=>prev.includes(tag)?prev.filter(x=>x!==tag):[...prev,tag])}><span>{helperName(tag)}</span><small className="room-staff-minutes">{(()=>{const visit=store.visits.filter(v=>v.tag===tag&&v.exited===null&&sameRoom(v,roomKey(selected))).sort((a,b)=>b.entered-a.entered)[0];return visit?Math.max(0,Math.floor((now-visit.entered)/60000))+'분':'--분'})()}</small></button>)}</div>{!selected.tags.length&&<p className="hint">배치 인원 없음</p>}{chosen.length>0&&<div className="room-out-area"><div className="room-selection-actions"><button type="button" className="room-selection-clear" onClick={()=>setChosen([])}>선택 취소</button><button type="button" className="room-out-button" disabled={outBusy||!chosen.some(tag=>store.rooms.some(r=>r.tags.includes(tag)))} onClick={()=>outSelectedFromRoom(chosen)}>OUT</button></div><small>{chosen.length}명 선택 · 상세창을 닫고 이동할 방을 누르세요</small></div>}</section></div>}
     {false&&!!collectId&&isAdmin&&<div className="overlay" onClick={()=>setCollectId(null)}><section className="modal" onClick={e=>e.stopPropagation()}><div className="section"><h2>미수금 전액 회수</h2><button onClick={()=>setCollectId(null)}>닫기</button></div><p className="hint">{(()=>{const p=store.payments.find(x=>x.id===collectId);return p?.room != null && p?.amount != null ? `${p?.room} · ${p?.amount?.toLocaleString('ko-KR')}원` : '결제 내역 확인 중'})()}</p><h3>회수 수단 선택</h3><div className="pay-methods">{(['현금','카드','이체'] as const).map(m=><button type="button" key={m} className={collectMethod===m?'active':''} onClick={()=>setCollectMethod(m)}>{m}</button>)}</div><label className="amount-label">회수 비고 (선택)<textarea rows={2} maxLength={500} value={collectNote} onChange={e=>setCollectNote(e.target.value)} placeholder="예: 계좌 입금 확인"/></label><button className="pay-submit" disabled={!collectMethod} onClick={()=>collectUnpaid()}>선택한 수단으로 전액 회수</button></section></div>}
     {false&&!!checkout && <div className="overlay" onClick={() => setCheckout(null)}><section className="modal" onClick={e => e.stopPropagation()}><div className="section"><h2>{roomName(checkout??'')} · 마무리(결제)</h2><button onClick={() => setCheckout(null)}>취소</button></div><p className="hint">결제 수단을 선택하고 금액을 입력한 후 완료하세요. 미수는 실제 수금이 아닌 미수 기록으로 저장됩니다.</p><div className="pay-methods">{(['카드','현금','이체','미수'] as const).map(m => <button key={m} className={payMethod === m ? 'active' : ''} onClick={() => setPayMethod(m)}>{m}</button>)}</div><label className="amount-label">{payMethod === '미수' ? '미수 금액' : '결제금액'} (원)<input inputMode="numeric" type="text" pattern="[0-9]*" placeholder="예: 150000" value={payAmount} onChange={e => setPayAmount(e.target.value.replace(/[^0-9]/g,''))}/></label><label className="amount-label checkout-extra">담당<input type="text" maxLength={80} placeholder="담당자 이름 입력" value={payManager} onChange={e => setPayManager(e.target.value)}/></label>{store.showWari!==false&&<label className="amount-label checkout-extra">와리<input type="text" value={payWari} onChange={e=>setPayWari(e.target.value)} placeholder="와리 입력"/></label>}{store.showWt!==false&&<label className="amount-label checkout-extra">WT<input type="text" value={payWt} onChange={e=>setPayWt(e.target.value)} placeholder="WT 입력"/></label>}<label className="amount-label checkout-extra">비고 (메모)<textarea rows={3} maxLength={1000} placeholder="결제 관련 메모 입력" value={payMemo} onChange={e => setPayMemo(e.target.value)}/></label><button className="pay-submit" disabled={checkoutSaving || !payMethod || !payAmount || Number(payAmount) <= 0} onClick={saveCheckout}>{checkoutSaving?'결제 저장 중...':'완료 · 기록 저장 및 방 마무리'}</button></section></div>}
     {pendingWrites>0&&<div className="room-write-status" role="status" aria-live="polite">서버 저장 중 · {pendingWrites}건</div>}{notice&&<div className="cloud-error" role="alert"><span>{notice}</span><button type="button" onClick={()=>setNotice('')}>닫기</button></div>}
-    {groupDraft&&<div className="overlay" onClick={()=>setGroupDraft(null)}><section className="modal app-dialog" role="dialog" aria-modal="true" onClick={e=>e.stopPropagation()}><h2>묶음 추가</h2><label className="amount-label">묶음 이름<input autoFocus maxLength={40} value={groupDraft.name} onChange={e=>setGroupDraft(v=>v?{...v,name:e.target.value}:null)}/></label><label className="amount-label">소속 가게<select value={groupDraft.shopId} onChange={e=>setGroupDraft(v=>v?{...v,shopId:e.target.value}:null)}>{shops.map(sh=><option key={sh.id} value={sh.id}>{sh.name}</option>)}</select></label><div className="app-dialog-actions"><button type="button" onClick={()=>setGroupDraft(null)}>취소</button><button type="button" className="app-dialog-accept" disabled={!groupDraft.name.trim()||!groupDraft.shopId} onClick={()=>{const name=groupDraft.name.trim(),shopId=groupDraft.shopId;if(groups.some(g=>g.shopId===shopId&&g.name.toLocaleLowerCase()===name.toLocaleLowerCase())){notify('같은 가게에 이미 등록된 묶음 이름입니다.');return}setStore(v=>({...v,groups:[...(v.groups??[]),{id:crypto.randomUUID(),shopId,name,layout:[]}]}));setGroupDraft(null)}}>추가</button></div></section></div>}
+    {groupDraft&&<div className="overlay" onClick={()=>setGroupDraft(null)}><section className="modal app-dialog" role="dialog" aria-modal="true" onClick={e=>e.stopPropagation()}><h2>묶음 추가</h2><label className="amount-label">묶음 이름<input autoFocus maxLength={40} value={groupDraft.name} onChange={e=>setGroupDraft(v=>v?{...v,name:e.target.value}:null)}/></label><label className="amount-label">소속 가게<select value={groupDraft.shopId} onChange={e=>setGroupDraft(v=>v?{...v,shopId:e.target.value}:null)}>{shops.map(sh=><option key={sh.id} value={sh.id}>{sh.name}</option>)}</select></label><div className="app-dialog-actions"><button type="button" onClick={()=>setGroupDraft(null)}>취소</button><button type="button" className="app-dialog-accept" disabled={!groupDraft.name.trim()||!groupDraft.shopId} onClick={()=>{const name=groupDraft.name.trim(),shopId=groupDraft.shopId;if(groups.some(g=>g.shopId===shopId&&g.name.toLocaleLowerCase()===name.toLocaleLowerCase())){notify('같은 가게에 이미 등록된 묶음 이름입니다.');return}setStore(retrySafe((v,retry)=>({...v,groups:[...(v.groups??[]),{id:retry.uuid(),shopId,name,layout:[]}]})));setGroupDraft(null)}}>추가</button></div></section></div>}
     {false&&!!ledgerEdit&&<div className="overlay" onClick={()=>setLedgerEdit(null)}><section className="modal app-dialog" role="dialog" aria-modal="true" onClick={e=>e.stopPropagation()}><h2>장부 정정</h2><label className="amount-label">정정 금액 (원)<input inputMode="numeric" value={ledgerEdit?.amount??''} onChange={e=>setLedgerEdit(v=>v?{...v,amount:e.target.value.replace(/[^0-9]/g,'')}:null)}/></label><label className="amount-label">결제수단<select value={ledgerEdit?.method??'현금'} onChange={e=>setLedgerEdit(v=>v?{...v,method:e.target.value as Payment['method']}:null)}>{(['현금','카드','이체','미수'] as const).map(m=><option key={m} value={m}>{m}</option>)}</select></label><label className="amount-label">정정 사유 (필수)<textarea rows={3} maxLength={500} value={ledgerEdit?.note??''} onChange={e=>setLedgerEdit(v=>v?{...v,note:e.target.value}:null)}/></label><div className="app-dialog-actions"><button type="button" onClick={()=>setLedgerEdit(null)}>취소</button><button type="button" className="app-dialog-accept" disabled={!ledgerEdit?.note?.trim()||!ledgerEdit?.amount} onClick={saveLedgerCorrection}>정정 저장</button></div></section></div>}
     {uiDialog&&<div className="overlay app-dialog-overlay" onClick={()=>setUiDialog(null)}><section className="modal app-dialog" role="dialog" aria-modal="true" aria-labelledby="app-dialog-title" onClick={e=>e.stopPropagation()}><h2 id="app-dialog-title">{uiDialog.title}</h2>{uiDialog.message&&<p>{uiDialog.message}</p>}{uiDialog.kind==='input'&&<input autoFocus aria-label={uiDialog.title} maxLength={80} value={uiDialog.value} onChange={e=>setUiDialog(v=>v?{...v,value:e.target.value}:null)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();acceptDialog()}}}/>}<div className="app-dialog-actions"><button type="button" onClick={()=>setUiDialog(null)}>취소</button><button type="button" className={uiDialog.danger?'app-dialog-danger':'app-dialog-accept'} disabled={uiDialog.kind==='input'&&!uiDialog.value.trim()} onClick={acceptDialog}>{uiDialog.kind==='input'?'저장':'확인'}</button></div></section></div>}
     {roomMove&&<div className="overlay" onClick={()=>setRoomMove(null)}><section className="modal room-operation-modal" onClick={e=>e.stopPropagation()}><h2>진행 중 방 이동</h2><p className="hint">{roomName(roomMove)}에서 이동할 빈방을 선택해 주세요.</p><div className="room-move-targets">{store.rooms.filter(r=>{const source=store.rooms.find(x=>roomKey(x)===roomMove);const shop=(room:Room)=>groups.find(g=>g.id===room.groupId)?.shopId;return source&&roomKey(r)!==roomMove&&shop(r)===shop(source)&&r.started===null&&!r.cleaning&&!r.tags.length&&!(r.headcount??0)&&!r.memo?.trim()&&!store.sessions.some(x=>x.ended===null&&sameRoom(x,roomKey(r)))}).map(r=><button type="button" key={roomKey(r)} className={roomMoveTarget===roomKey(r)?'selected':''} onClick={()=>setRoomMoveTarget(roomKey(r))}>{r.id}</button>)}</div><div className="room-modal-actions"><button type="button" onClick={()=>setRoomMove(null)}>취소</button><button type="button" disabled={!roomMoveTarget} onClick={()=>moveActiveRoom(roomMove!,roomMoveTarget)}>이동 확정</button></div></section></div>}
     {startTimeEdit&&<div className="overlay" onClick={()=>setStartTimeEdit(null)}><section className="modal room-operation-modal" onClick={e=>e.stopPropagation()}><h2>방 시작 시간 수정</h2><p className="hint">시간만 입력하세요. 오늘 또는 가장 최근의 해당 시각으로 설정합니다.</p><label htmlFor="room-start-time-input">시작 시각</label><input id="room-start-time-input" type="time" value={startTimeDraft} onChange={e=>setStartTimeDraft(e.target.value)}/><p className="hint">시작 시간 변경만큼 종료 예정 시간도 함께 조정됩니다. 직원 입실 기록은 유지됩니다.</p><div className="room-modal-actions"><button type="button" onClick={()=>setStartTimeEdit(null)}>취소</button><button type="button" disabled={!startTimeDraft} onClick={()=>updateRoomStartTime(startTimeEdit!,startTimeDraft)}>저장</button></div></section></div>}
-    {adjust && <div className="overlay" onClick={() => setAdjust(null)}><section className="modal" onClick={e => e.stopPropagation()}><div className="section"><h2>{roomName(adjust)} 시간 조절</h2><button onClick={() => setAdjust(null)}>닫기</button></div><div className="adjust-live-clock" aria-live="off"><span>현재 남은 시간</span><strong>{format((store.rooms.find(r=>roomKey(r)===adjust)?.ends??now)-now)}</strong></div><p className="hint">남은 시간을 분 단위로 직접 입력하세요. 34 입력 시 34분 00초로 설정됩니다.</p><form className="direct-time-form" onSubmit={e=>{e.preventDefault();setRemainingMinutes(adjust,directMinutes)}}><label htmlFor="direct-minutes">남은 시간 (분)</label><input id="direct-minutes" type="number" inputMode="numeric" min="1" max="99999" step="1" placeholder="예: 34" value={directMinutes} onChange={e=>setDirectMinutes(e.target.value)} required/><button type="submit">직접 입력 · 시간 적용</button></form><div className="quick-time-grid">{[1,5,10,30,60].map(n=><button type="button" key={'plus'+n} className="quick-time-plus" onClick={()=>changeTime(adjust,n)}>+{n===60?'1시간':n+'분'}</button>)}{[1,5,10,30,60].map(n=><button type="button" key={'minus'+n} className="quick-time-minus" onClick={()=>changeTime(adjust,-n)}>−{n===60?'1시간':n+'분'}</button>)}</div></section></div>}
+    {adjust && <div className="overlay" onClick={() => setAdjust(null)}><section className="modal" onClick={e => e.stopPropagation()}><div className="section"><h2>{roomName(adjust)} 시간 조절</h2><button onClick={() => setAdjust(null)}>닫기</button></div><div className="adjust-live-clock" aria-live="off"><span>현재 남은 시간</span><strong>{<Countdown ends={store.rooms.find(r=>roomKey(r)===adjust)?.ends??null} empty="00:00:00"/>}</strong></div><p className="hint">남은 시간을 분 단위로 직접 입력하세요. 34 입력 시 34분 00초로 설정됩니다.</p><form className="direct-time-form" onSubmit={e=>{e.preventDefault();setRemainingMinutes(adjust,directMinutes)}}><label htmlFor="direct-minutes">남은 시간 (분)</label><input id="direct-minutes" type="number" inputMode="numeric" min="1" max="99999" step="1" placeholder="예: 34" value={directMinutes} onChange={e=>setDirectMinutes(e.target.value)} required/><button type="submit">직접 입력 · 시간 적용</button></form><div className="quick-time-grid">{[1,5,10,30,60].map(n=><button type="button" key={'plus'+n} className="quick-time-plus" onClick={()=>changeTime(adjust,n)}>+{n===60?'1시간':n+'분'}</button>)}{[1,5,10,30,60].map(n=><button type="button" key={'minus'+n} className="quick-time-minus" onClick={()=>changeTime(adjust,-n)}>−{n===60?'1시간':n+'분'}</button>)}</div></section></div>}
     {viewSession && <div className="overlay" onClick={() => setViewSession(null)}><section className="modal" onClick={e => e.stopPropagation()}><div className="section"><h2>이용 회차 상세</h2><button onClick={() => setViewSession(null)}>닫기</button></div>{(() => { const x = store.sessions.find(s => s.id === viewSession); if (!x) return null; const next = store.sessions.filter(s => (x.roomUid ? s.roomUid === x.roomUid : s.room === x.room) && s.started > x.started).sort((a,b) => a.started-b.started)[0]; const end = x.ended ?? next?.started ?? now; return <><p>{x.room} · 시작 {date(x.started)}</p><p>종료 {x.ended ? date(x.ended) : '진행 중'} · 경과 {Math.floor((end-x.started)/60000)}분</p><h3>태그 입퇴실</h3>{store.visits.filter(v => (x.roomUid ? v.roomUid === x.roomUid : v.room === x.room) && v.entered >= x.started && v.entered <= end).map(v => <p className="visit" key={v.id}>{helperName(v.tag)} · 입실 {date(v.entered)} · 퇴실 {v.exited ? date(v.exited) : '이용 중'}</p>)}<h3>조작 기록</h3>{store.logs.filter(l => (x.roomUid ? l.roomUid === x.roomUid : l.room === x.room) && l.at >= x.started && l.at <= end).map(l => <p className="visit" key={l.id}>{date(l.at)} · {l.action}</p>)}</> })()}</section></div>}
   </div>
 }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import {partitionStore} from '../src/services/perf/model.ts'
 import { applyCheckout } from '../src/services/checkout.ts'
 
 const request={paymentId:'pay-1',roomUid:'room-1',method:'카드',amount:150000,at:2000,manager:'',memo:'',wari:'',wt:''}
@@ -46,4 +47,12 @@ test('legacy room with no session still checks out',()=>{
   const result=applyCheckout(source,request)
   assert.ok(result)
   assert.equal(result.payments[0].sessionId,null)
+})
+
+test('checkout clears run metadata so finished records can be archived',()=>{
+ const source=store();source.rooms[0].runStartedAt=900
+ const result=applyCheckout(source,request)
+ assert.equal(result.rooms[0].runStartedAt,undefined)
+ const split=partitionStore(result,{id:'checkout-archive',uid:'worker',epoch:1,at:2000})
+ assert.equal(split.state.visits.length,0);assert.equal(split.state.sessions.length,0)
 })

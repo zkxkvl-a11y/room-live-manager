@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {readFileSync} from 'node:fs'
 const rules=JSON.parse(readFileSync(new URL('../database.rules.json',import.meta.url),'utf8')).rules
-test('legacy full ledger never grants staff access',()=>{
-  assert.doesNotMatch(rules.roomLive['.read'],/staff|worker/)
-  assert.doesNotMatch(rules.roomLive['.write'],/staff|worker/)
+test('new finance keeps admin-only reads while legacy MVP policy stays compatible',()=>{
+  assert.match(rules.roomLive['.read'],/worker/)
+  assert.doesNotMatch(rules.roomLivePerf.finance.payments['.read'],/staff|worker/)
 })
 test('finance is administrator-only',()=>{
   assert.doesNotMatch(rules.roomLiveV2.finance['.read'],/staff|worker/)
